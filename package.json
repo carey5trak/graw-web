@@ -1,0 +1,28 @@
+{
+  "name": "graw-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ghost Recon: Advanced Warfighter — Browser 3D Tactical Shooter Rebuild",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "vite --port 5173 --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173 --host",
+    "start": "node server/mp-server.mjs",
+    "share": "node scripts/share-internet.mjs"
+  },
+  "dependencies": {
+    "peerjs": "^1.5.4",
+    "three": "^0.174.0",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/three": "^0.174.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

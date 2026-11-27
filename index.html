@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GHOST RECON: ADVANCED WARFIGHTER — Browser Tactical Edition</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Share+Tech+Mono&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <!-- WebGL Game Canvas Container -->
+      <div id="canvas-container"></div>
+
+      <!-- Night Vision Overlay -->
+      <div id="nvg-overlay" class="hidden">
+        <div class="nvg-vignette"></div>
+        <div class="nvg-scanlines"></div>
+        <div class="nvg-badge">AN/PVS-14 NVG // ACTIVE</div>
+      </div>
+
+      <!-- Scope Overlay (Barrett M99 / Optical Zoom) -->
+      <div id="scope-overlay" class="hidden">
+        <div class="scope-ring">
+          <div class="scope-cross-h"></div>
+          <div class="scope-cross-v"></div>
+          <div class="scope-mil-dots"></div>
+          <div class="scope-readout-tl" id="scope-zoom-label">6.0X OPTIC</div>
+          <div class="scope-readout-br" id="scope-range-label">RNG ---M</div>
+        </div>
+      </div>
+
+      <!-- Damage / Low Health Vignette -->
+      <div id="damage-overlay"></div>
+      <div id="damage-arc-container">
+        <div id="damage-arc"></div>
+      </div>
+
+      <!-- 3D Projected Cross-Com World Markers Layer -->
+      <div id="world-markers-layer"></div>
+
+      <!-- In-Game Cross-Com 1.0 HUD -->
+      <div id="hud" class="hidden">
+        <!-- Subtle Helmet Visor Frame -->
+        <div class="visor-corners">
+          <span class="vc tl"></span>
+          <span class="vc tr"></span>
+          <span class="vc bl"></span>
+          <span class="vc br"></span>
+        </div>
+
+        <!-- Top-Left: Live Cross-Com PiP Viewport Frame -->
+        <div id="crosscom-panel">
+          <div class="cc-header">
+            <span class="cc-dot"></span>
+            <span id="cc-feed-title">CROSS-COM // UAV CYPHER</span>
+            <span class="cc-key">[T]</span>
+          </div>
+          <div id="cc-viewport-box">
+            <div class="cc-scanlines"></div>
+            <div class="cc-reticle"></div>
+            <div class="cc-rec">LIVE FEED</div>
+            <div class="cc-telemetry" id="cc-telemetry">ALT 42M // TRACKING</div>
+          </div>
+          <div id="radio-feed"></div>
+        </div>
+
+        <!-- Top-Center: Compass & Active Objective Banner -->
+        <div id="compass-panel">
+          <div class="compass-strip">
+            <div id="compass-ticks"></div>
+            <div class="compass-center-notch"></div>
+          </div>
+          <div id="compass-heading">000° N</div>
+          <div id="objective-banner">
+            <span class="obj-diamond">◆</span>
+            <span id="objective-text">SECURE THE LANDING ZONE</span>
+          </div>
+          <div id="mp-score-banner" class="hidden"></div>
+        </div>
+
+        <!-- Top-Right: Tactical Support & Mission Stats -->
+        <div id="support-panel">
+          <div class="support-row" id="sup-uav">
+            <span class="sup-key">[V]</span>
+            <span class="sup-name">UAV DRONE</span>
+            <span class="sup-status" id="sup-uav-status">READY</span>
+          </div>
+          <div class="support-row" id="sup-arty">
+            <span class="sup-key">[X]</span>
+            <span class="sup-name">ARTILLERY</span>
+            <span class="sup-status" id="sup-arty-status">READY</span>
+          </div>
+          <div class="support-row" id="sup-nvg">
+            <span class="sup-key">[N]</span>
+            <span class="sup-name">NIGHT VISION</span>
+            <span class="sup-status" id="sup-nvg-status">OFF</span>
+          </div>
+          <div class="support-row" id="sup-map">
+            <span class="sup-key">[M]</span>
+            <span class="sup-name">TAC MAP</span>
+            <span class="sup-status">OPEN</span>
+          </div>
+          <div class="mission-counters">
+            <div>HOSTILES <span id="hud-hostiles">0</span></div>
+            <div>KILLS <span id="hud-kills">0</span></div>
+          </div>
+        </div>
+
+        <!-- Multiplayer Live Kill Feed -->
+        <div id="kill-feed"></div>
+
+        <!-- Multiplayer In-Game Quick Radio Chat -->
+        <div id="ingame-chat-box" class="hidden">
+          <span class="chat-prefix">RADIO &gt;</span>
+          <input id="ingame-chat-input" type="text" maxlength="120" placeholder="Type message and press Enter..." />
+        </div>
+
+        <!-- Multiplayer Respawn / Downed Overlay -->
+        <div id="respawn-overlay" class="hidden">
+          <div class="respawn-card">
+            <div class="respawn-killer" id="respawn-killer">NEUTRALIZED</div>
+            <div class="respawn-timer" id="respawn-timer">REDEPLOYING IN 3.5s</div>
+          </div>
+        </div>
+
+        <!-- Center Dynamic Tactical Reticle -->
+        <div id="crosshair">
+          <div class="ch-line ch-top"></div>
+          <div class="ch-line ch-bottom"></div>
+          <div class="ch-line ch-left"></div>
+          <div class="ch-line ch-right"></div>
+          <div class="ch-dot"></div>
+          <div id="hitmarker" class="hidden">
+            <span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+
+        <!-- Center Interaction / Context Order Hint -->
+        <div id="context-hint" class="hidden"></div>
+
+        <!-- Bottom-Left: Ghost Squad Status & Order Bar -->
+        <div id="squad-panel">
+          <div class="squad-header">
+            <span>GHOST TEAM</span>
+            <span class="squad-select-label" id="squad-selected-label">CMD: ALL [F1-F4]</span>
+          </div>
+          <div id="squad-cards"></div>
+          <div class="order-bar">
+            <span class="ord-pill" data-ord="move"><b>[F / 5]</b> MOVE</span>
+            <span class="ord-pill" data-ord="follow"><b>[6]</b> REGROUP</span>
+            <span class="ord-pill" data-ord="attack"><b>[7]</b> ATTACK</span>
+            <span class="ord-pill" data-ord="cover"><b>[8]</b> COVER</span>
+          </div>
+        </div>
+
+        <!-- Bottom-Center: Player Health, Stance & Medkit -->
+        <div id="vitals-panel">
+          <div class="stance-indicator" id="stance-indicator">STAND</div>
+          <div class="health-bar-wrap">
+            <div class="health-label">
+              <span>CAPT. MITCHELL</span>
+              <span id="health-val">100%</span>
+            </div>
+            <div class="health-track">
+              <div id="health-fill"></div>
+            </div>
+          </div>
+          <div class="medkit-pill" id="medkit-pill">[H] MED <span id="medkit-count">2</span></div>
+        </div>
+
+        <!-- Bottom-Right: Weapon & Ammo Readout -->
+        <div id="weapon-panel">
+          <div class="weapon-slots" id="weapon-slots"></div>
+          <div class="weapon-main-row">
+            <div class="weapon-info">
+              <div id="weapon-name">FN SCAR-L</div>
+              <div class="weapon-meta">
+                <span id="fire-mode-badge">AUTO [B]</span>
+                <span id="grenade-badge">FRAG [G] x3</span>
+              </div>
+            </div>
+            <div class="ammo-readout">
+              <span id="ammo-mag">30</span>
+              <span class="ammo-sep">/</span>
+              <span id="ammo-reserve">180</span>
+            </div>
+          </div>
+          <div id="reload-bar" class="hidden"><div id="reload-fill"></div></div>
+        </div>
+      </div>
+
+      <!-- Tactical Command Map Overlay (Tab / M) -->
+      <div id="tacmap-overlay" class="hidden">
+        <div class="tacmap-window">
+          <div class="tacmap-header">
+            <div>
+              <span class="cc-dot"></span>
+              CROSS-COM TACTICAL SATELLITE MAP — <span id="tacmap-mission-name">OP 01</span>
+            </div>
+            <button id="btn-close-tacmap" class="btn-ghost-sm">RESUME [M / ESC]</button>
+          </div>
+          <div class="tacmap-body">
+            <div class="tacmap-canvas-wrap">
+              <canvas id="tacmap-canvas" width="640" height="640"></canvas>
+              <div class="tacmap-hint">
+                LEFT-CLICK: Move Selected Ghosts &nbsp;|&nbsp; SHIFT+CLICK: Attack Order &nbsp;|&nbsp; RIGHT-CLICK: Artillery Strike
+              </div>
+            </div>
+            <div class="tacmap-sidebar">
+              <h3>MISSION OBJECTIVES</h3>
+              <ul id="tacmap-objectives"></ul>
+              <div id="tacmap-scoreboard" class="hidden"></div>
+              <h3>SQUAD SELECTION</h3>
+              <div id="tacmap-squad-btns" class="tacmap-btn-grid"></div>
+              <h3>QUICK ORDERS</h3>
+              <div class="tacmap-btn-grid">
+                <button class="tac-cmd-btn" data-tac-order="follow">REGROUP ON LEAD</button>
+                <button class="tac-cmd-btn" data-tac-order="cover">HOLD &amp; COVER</button>
+                <button class="tac-cmd-btn" data-tac-order="uav">DEPLOY UAV</button>
+              </div>
+              <div class="tacmap-legend">
+                <div><span class="leg-dot leg-player"></span> Capt. Mitchell (You)</div>
+                <div><span class="leg-dot leg-ghost"></span> Ghost Squadmates</div>
+                <div><span class="leg-dot leg-enemy"></span> Spotted Hostiles</div>
+                <div><span class="leg-dot leg-obj"></span> Mission Objectives</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Main Menu / Mission Selection Hub -->
+      <div id="main-menu">
+        <div class="menu-bg-grid"></div>
+        <div class="menu-container">
+          <header class="menu-header">
+            <div class="menu-eyebrow">TOM CLANCY'S // TACTICAL BROWSER REBUILD</div>
+            <h1 class="menu-title">
+              GHOST RECON
+              <span>ADVANCED WARFIGHTER</span>
+            </h1>
+            <div class="menu-subtitle">
+              MEXICO CITY URBAN WARFARE &nbsp;·&nbsp; CROSS-COM 1.0 SQUAD COMMAND &nbsp;·&nbsp; LIVE MULTIPLAYER
+            </div>
+            <div class="mode-tabs">
+              <button id="tab-singleplayer" class="mode-tab active">SINGLEPLAYER CAMPAIGN</button>
+              <button id="tab-multiplayer" class="mode-tab">
+                MULTIPLAYER (CO-OP / TDM / FFA)
+                <span id="mp-conn-pill" class="conn-pill offline">CONNECTING</span>
+              </button>
+            </div>
+          </header>
+
+          <!-- SINGLEPLAYER VIEW -->
+          <div id="sp-menu-view" class="menu-grid">
+            <section class="menu-panel missions-panel">
+              <div class="panel-title">SELECT OPERATION</div>
+              <div id="mission-list" class="mission-list"></div>
+            </section>
+
+            <section class="menu-panel config-panel">
+              <div class="panel-title">OPERATION BRIEFING</div>
+              <div id="briefing-card" class="briefing-card"></div>
+
+              <div class="panel-title" style="margin-top: 14px">PRIMARY LOADOUT &amp; DIFFICULTY</div>
+              <div class="config-row">
+                <label>STARTING PRIMARY</label>
+                <div id="primary-picker" class="pill-group"></div>
+              </div>
+              <div class="config-row">
+                <label>DIFFICULTY</label>
+                <div id="difficulty-picker" class="pill-group"></div>
+              </div>
+
+              <button id="btn-deploy" class="btn-deploy">
+                <span>DEPLOY GHOST TEAM</span>
+                <small>ENTER COMBAT (POINTER LOCK)</small>
+              </button>
+
+              <div class="controls-summary">
+                <div><b>WASD</b> Move · <b>Mouse</b> Aim · <b>LMB</b> Fire · <b>RMB</b> ADS</div>
+                <div><b>Shift</b> Sprint · <b>Ctrl</b> Crouch · <b>Q/E</b> Lean · <b>Space</b> Jump</div>
+                <div><b>1-4</b> Weapons · <b>R</b> Reload · <b>G</b> Frag · <b>B</b> Fire Mode</div>
+                <div><b>F</b> Quick Squad Order · <b>F1-F4</b> Select Ghost · <b>5-8</b> Orders</div>
+                <div><b>V</b> UAV Drone · <b>X</b> Artillery · <b>T</b> Cross-Com Cam · <b>N</b> NVG · <b>M</b> Tac Map</div>
+              </div>
+            </section>
+          </div>
+
+          <!-- MULTIPLAYER BROWSER & LOBBY VIEW -->
+          <div id="mp-menu-view" class="hidden">
+            <!-- Network Transport Bar (Internet P2P vs Dedicated WS/Cloud Server) -->
+            <div class="mp-transport-bar">
+              <div class="mp-transport-pills">
+                <button id="btn-transport-p2p" class="pick-pill active">INTERNET P2P (WEBRTC · GLOBAL)</button>
+                <button id="btn-transport-ws" class="pick-pill">SERVER RELAY (WS / CLOUD / LAN)</button>
+              </div>
+              <div id="mp-server-url-row" class="mp-server-url-row hidden">
+                <input
+                  id="mp-server-url-input"
+                  type="text"
+                  placeholder="Server URL (blank = current host, or e.g. https://graw.onrender.com)"
+                />
+                <button id="btn-mp-connect-server" class="btn-ghost-sm">CONNECT</button>
+              </div>
+            </div>
+
+            <!-- Browser Sub-View (not yet in a room) -->
+            <div id="mp-browser-view" class="menu-grid">
+              <section class="menu-panel">
+                <div class="panel-title" id="mp-browser-title">JOIN INTERNET ROOM</div>
+                <div class="mp-join-bar">
+                  <input id="mp-callsign-input" type="text" maxlength="16" placeholder="YOUR CALLSIGN" value="MITCHELL" />
+                  <input id="mp-join-code-input" type="text" maxlength="6" placeholder="ROOM CODE" />
+                  <button id="btn-mp-join-code" class="btn-secondary">JOIN CODE</button>
+                  <button id="btn-mp-refresh" class="btn-ghost-sm">REFRESH</button>
+                </div>
+                <div id="mp-error-banner" class="mp-error hidden"></div>
+                <div id="mp-room-list" class="mp-room-list"></div>
+                <div id="mp-network-tip" class="mp-lan-tip">
+                  <b>INTERNET P2P MODE:</b> Create a room to get a 4-letter code &amp; invite link — works across the internet behind home routers with zero port forwarding!
+                </div>
+              </section>
+
+              <section class="menu-panel">
+                <div class="panel-title">CREATE OPERATION ROOM</div>
+                <div class="config-row">
+                  <label>MULTIPLAYER MODE</label>
+                  <div id="mp-create-mode-picker" class="pill-group"></div>
+                </div>
+                <div class="config-row">
+                  <label>MEXICO CITY MAP</label>
+                  <select id="mp-create-map-select" class="mp-select"></select>
+                </div>
+                <div class="config-row">
+                  <label>STARTING PRIMARY WEAPON</label>
+                  <div id="mp-primary-picker" class="pill-group"></div>
+                </div>
+                <div class="config-row">
+                  <label>MATCH GOAL (TDM / FFA KILLS)</label>
+                  <div id="mp-score-picker" class="pill-group"></div>
+                </div>
+                <button id="btn-mp-create" class="btn-deploy">
+                  <span>CREATE MULTIPLAYER ROOM</span>
+                  <small>HOST CO-OP, TEAM DEATHMATCH OR FREE-FOR-ALL</small>
+                </button>
+              </section>
+            </div>
+
+            <!-- Active Room Lobby Sub-View -->
+            <div id="mp-lobby-view" class="menu-grid hidden">
+              <section class="menu-panel">
+                <div class="lobby-top-bar">
+                  <div>
+                    <div class="panel-title" style="margin-bottom: 2px; border: none; padding: 0">SQUAD ROOM LOBBY</div>
+                    <div id="lobby-room-title" class="lobby-room-name">ROOM</div>
+                  </div>
+                  <div class="room-code-box">
+                    <span>CODE</span>
+                    <strong id="lobby-room-code">----</strong>
+                  </div>
+                </div>
+                <div id="lobby-player-list" class="lobby-player-list"></div>
+                <div class="lobby-actions-row">
+                  <button id="btn-lobby-copy-invite" class="btn-secondary">COPY INVITE LINK</button>
+                  <button id="btn-lobby-switch-team" class="btn-secondary">SWITCH TEAM</button>
+                  <button id="btn-lobby-leave" class="btn-secondary">LEAVE ROOM</button>
+                </div>
+                <div class="panel-title" style="margin-top: 12px">LOBBY RADIO CHAT</div>
+                <div id="lobby-chat-log" class="lobby-chat-log"></div>
+                <form id="lobby-chat-form" class="lobby-chat-form">
+                  <input id="lobby-chat-input" type="text" maxlength="120" placeholder="Send tactical message..." />
+                  <button type="submit" class="btn-ghost-sm">SEND</button>
+                </form>
+              </section>
+
+              <section class="menu-panel">
+                <div class="panel-title">OPERATION SETTINGS</div>
+                <div class="config-row">
+                  <label>MODE</label>
+                  <div id="lobby-mode-picker" class="pill-group"></div>
+                </div>
+                <div class="config-row">
+                  <label>MAP</label>
+                  <select id="lobby-map-select" class="mp-select"></select>
+                </div>
+                <div class="config-row">
+                  <label>SCORE LIMIT (PVP)</label>
+                  <div id="lobby-score-picker" class="pill-group"></div>
+                </div>
+                <div class="config-row">
+                  <label>YOUR STARTING WEAPON</label>
+                  <div id="lobby-weapon-picker" class="pill-group"></div>
+                </div>
+                <button id="btn-lobby-start" class="btn-deploy">
+                  <span>LAUNCH MULTIPLAYER OPERATION</span>
+                  <small id="lobby-start-sub">HOST STARTS MATCH FOR ALL OPERATORS</small>
+                </button>
+                <div class="controls-summary">
+                  <div><b>CO-OP:</b> Clear Mexico City Ops together · Revive downed teammates with <b>[H]</b></div>
+                  <div><b>TDM / FFA:</b> Real-time PvP combat · Live Kill Feed · <b>[T]</b> Teammate Helmet Cam</div>
+                  <div><b>ENTER</b> In-Game Radio Chat · <b>M / TAB</b> Tactical Map &amp; Live Scoreboard</div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Pause / Click-to-Resume Overlay -->
+      <div id="pause-overlay" class="hidden">
+        <div class="modal-card">
+          <div class="modal-eyebrow">CROSS-COM LINK STANDBY</div>
+          <h2 id="pause-title">OPERATION PAUSED</h2>
+          <p class="modal-sub">Click Resume to lock mouse cursor and continue tactical command.</p>
+          <div class="modal-controls-grid">
+            <div><b>F</b> Context Order at Crosshair</div>
+            <div><b>F1–F4</b> Select All / Allen / Brown / Kirkland</div>
+            <div><b>5 / 6 / 7 / 8</b> Move / Regroup / Attack / Cover</div>
+            <div><b>V / X</b> UAV Recon / Artillery Strike</div>
+            <div><b>T / N / M</b> Cross-Com Cam / Night Vision / Map</div>
+            <div><b>Q / E / Ctrl</b> Lean Left / Right / Crouch</div>
+          </div>
+          <div class="modal-actions">
+            <button id="btn-resume" class="btn-deploy">RESUME OPERATION</button>
+            <button id="btn-restart" class="btn-secondary">RESTART MISSION</button>
+            <button id="btn-menu" class="btn-secondary">RETURN TO HQ</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mission Complete / KIA Debriefing Overlay -->
+      <div id="debrief-overlay" class="hidden">
+        <div class="modal-card debrief-card">
+          <div class="modal-eyebrow" id="debrief-eyebrow">AFTER ACTION REPORT</div>
+          <h2 id="debrief-title">MISSION ACCOMPLISHED</h2>
+          <p id="debrief-desc" class="modal-sub"></p>
+          <div class="debrief-stats" id="debrief-stats"></div>
+          <div class="modal-actions">
+            <button id="btn-next-mission" class="btn-deploy">NEXT OPERATION</button>
+            <button id="btn-debrief-retry" class="btn-secondary">REPLAY OPERATION</button>
+            <button id="btn-debrief-menu" class="btn-secondary">RETURN TO HQ</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
