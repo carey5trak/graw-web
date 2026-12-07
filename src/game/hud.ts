@@ -9,14 +9,16 @@ import {
   ObjectiveState,
   RemotePlayerEntity,
   RoomState,
+  SmokeCloud,
   SoldierEntity,
+  WeaponId,
   WeaponRuntime,
 } from './types';
-import { WEAPON_ORDER, WEAPON_SPECS } from './weapons';
+import { getLoadoutSlots, WEAPON_SPECS } from './weapons';
 
 interface WorldMarkerItem {
   id: string;
-  kind: 'ghost' | 'enemy' | 'objective' | 'order';
+  kind: 'ghost' | 'enemy' | 'objective' | 'order' | 'grenade';
   worldPos: THREE.Vector3;
   label: string;
 }
@@ -44,12 +46,18 @@ export class HUDController {
   private weaponNameEl = document.getElementById('weapon-name')!;
   private fireModeBadge = document.getElementById('fire-mode-badge')!;
   private grenadeBadge = document.getElementById('grenade-badge')!;
+  private smokeBadge = document.getElementById('smoke-badge')!;
   private ammoMagEl = document.getElementById('ammo-mag')!;
   private ammoReserveEl = document.getElementById('ammo-reserve')!;
   private reloadBar = document.getElementById('reload-bar')!;
   private reloadFill = document.getElementById('reload-fill')!;
   private hudHostiles = document.getElementById('hud-hostiles')!;
   private hudKills = document.getElementById('hud-kills')!;
+  private hudFps = document.getElementById('hud-fps')!;
+  private hudPing = document.getElementById('hud-ping')!;
+  private miniRadarBox = document.getElementById('mini-radar-box')!;
+  private miniRadarCanvas = document.getElementById('mini-radar-canvas') as HTMLCanvasElement;
+  private miniRadarCtx = this.miniRadarCanvas.getContext('2d')!;
   private supUav = document.getElementById('sup-uav')!;
   private supUavStatus = document.getElementById('sup-uav-status')!;
   private supArty = document.getElementById('sup-arty')!;
@@ -98,10 +106,25 @@ export class HUDController {
   }
 
   private initWeaponSlots(): void {
-    this.weaponSlotsEl.innerHTML = WEAPON_ORDER.map((id) => {
-      const s = WEAPON_SPECS[id];
-      return `<div class="wslot" data-wslot="${id}">[${s.slot}] ${s.shortName}</div>`;
-    }).join('');
+    this.setLoadoutSlots(getLoadoutSlots('scarl'));
+  }
+
+  public setLoadoutSlots(slots: WeaponId[]): void {
+    this.weaponSlotsEl.innerHTML = slots
+      .map((id, i) => {
+        const s = WEAPON_SPECS[id];
+        return `<div class="wslot" data-wslot="${id}">[${i + 1}] ${s.shortName}</div>`;
+      })
+      .join('');
+  }
+
+  public setMiniRadarVisible(show: boolean): void {
+    this.miniRadarBox?.classList.toggle('hidden', !show);
+  }
+
+  public updateTelemetry(fps: number, pingText: string): void {
+    if (this.hudFps) this.hudFps.textContent = `${Math.round(fps)} FPS`;
+    if (this.hudPing) this.hudPing.textContent = pingText;
   }
 
   public setVisible(v: boolean): void {
@@ -233,6 +256,7 @@ export class HUDController {
     medkits: number;
     weapon: WeaponRuntime;
     grenades: number;
+    smokes?: number;
     ghosts: SoldierEntity[];
     selectedGhost: string | 'all';
     enemies: SoldierEntity[];
@@ -250,6 +274,10 @@ export class HUDController {
     mpMode?: MultiplayerMode | null;
     localTeam?: MultiplayerTeam;
     roomState?: RoomState | null;
+    dangerGrenades?: THREE.Vector3[];
+    mission?: MissionDef;
+    smokeClouds?: SmokeCloud[];
+    pvpBots?: (SoldierEntity & { mpTeam: MultiplayerTeam })[];
   }): void {
     const { dt } = params;
 
@@ -373,6 +401,7 @@ export class HUDController {
     this.weaponNameEl.textContent = w.spec.name;
     this.fireModeBadge.textContent = `${w.fireMode.toUpperCase()} [B]`;
     this.grenadeBadge.textContent = `FRAG [G] x${params.grenades}`;
+    if (this.smokeBadge) this.smokeBadge.textContent = `SMOKE [Z] x${params.smokes ?? 0}`;
     this.ammoMagEl.textContent = String(w.mag);
     this.ammoReserveEl.textContent = String(w.reserve);
     this.reloadBar.classList.toggle('hidden', !w.reloading);
@@ -435,8 +464,166 @@ export class HUDController {
         .join('');
     }
 
-    // Project 3D Cross-Com World Diamonds!
+    // Project 3D Cross-Com World Diamonds & render Mini-Radar!
     this.updateWorldMarkers(params);
+    if (params.mission && !this.miniRadarBox.classList.contains('hidden')) {
+      this.renderMiniRadar(params);
+    }
+  }
+
+  private renderMiniRadar(params: {
+    mission?: MissionDef;
+    playerPos: THREE.Vector3;
+    playerYaw: number;
+    ghosts: SoldierEntity[];
+    enemies: SoldierEntity[];
+    objectives: ObjectiveState[];
+    uavActive: boolean;
+    remotePlayers?: RemotePlayerEntity[];
+    mpMode?: MultiplayerMode | null;
+    localTeam?: MultiplayerTeam;
+    smokeClouds?: SmokeCloud[];
+    pvpBots?: (SoldierEntity & { mpTeam: MultiplayerTeam })[];
+  }): void {
+    const m = params.mission;
+    if (!m) return;
+    const ctx = this.miniRadarCtx;
+    const size = this.miniRadarCanvas.width;
+    const half = size / 2;
+    const range = 46; // meters visible from center to edge
+    const scale = (half - 6) / range;
+
+    ctx.clearRect(0, 0, size, size);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(half, half, half - 2, 0, Math.PI * 2);
+    ctx.clip();
+
+    ctx.fillStyle = 'rgba(4, 14, 24, 0.85)';
+    ctx.fillRect(0, 0, size, size);
+
+    // Range rings
+    ctx.strokeStyle = 'rgba(87, 214, 255, 0.16)';
+    ctx.lineWidth = 1;
+    for (const frac of [0.35, 0.68]) {
+      ctx.beginPath();
+      ctx.arc(half, half, (half - 4) * frac, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Rotate world so UP on radar is player's forward look direction!
+    const cos = Math.cos(params.playerYaw);
+    const sin = Math.sin(params.playerYaw);
+    const toRadar = (wx: number, wz: number): [number, number] => {
+      const dx = wx - params.playerPos.x;
+      const dz = wz - params.playerPos.z;
+      const rx = dx * cos - dz * sin;
+      const ry = dx * sin + dz * cos;
+      return [half + rx * scale, half + ry * scale];
+    };
+
+    // Nearby buildings
+    ctx.fillStyle = 'rgba(54, 118, 152, 0.42)';
+    for (const b of m.buildings) {
+      if (Math.hypot(b.x - params.playerPos.x, b.z - params.playerPos.z) > range + Math.max(b.w, b.d)) continue;
+      ctx.save();
+      const [bx, by] = toRadar(b.x, b.z);
+      ctx.translate(bx, by);
+      ctx.rotate(params.playerYaw);
+      ctx.fillRect((-b.w / 2) * scale, (-b.d / 2) * scale, b.w * scale, b.d * scale);
+      ctx.restore();
+    }
+
+    // Smoke clouds
+    for (const sm of params.smokeClouds || []) {
+      const [sx, sy] = toRadar(sm.position.x, sm.position.z);
+      ctx.fillStyle = 'rgba(200, 215, 224, 0.35)';
+      ctx.beginPath();
+      ctx.arc(sx, sy, sm.radius * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // UAV sweep ring
+    if (params.uavActive) {
+      const r = ((performance.now() * 0.055) % (half - 4)) + 4;
+      ctx.strokeStyle = 'rgba(88, 255, 149, 0.42)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(half, half, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Active Objectives
+    for (const o of params.objectives) {
+      if (!o.active || o.completed) continue;
+      const [ox, oy] = toRadar(o.def.position[0], o.def.position[2]);
+      const dist = Math.hypot(ox - half, oy - half);
+      const clampedX = dist > half - 9 ? half + ((ox - half) / dist) * (half - 9) : ox;
+      const clampedY = dist > half - 9 ? half + ((oy - half) / dist) * (half - 9) : oy;
+      ctx.fillStyle = '#ffbe46';
+      ctx.beginPath();
+      ctx.arc(clampedX, clampedY, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Friendly Ghosts & Teammates
+    for (const g of params.ghosts) {
+      if (!g.alive) continue;
+      const [gx, gy] = toRadar(g.position.x, g.position.z);
+      ctx.fillStyle = g.downed ? '#ff4747' : '#57d6ff';
+      ctx.beginPath();
+      ctx.arc(gx, gy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Spotted AI Enemies
+    for (const e of params.enemies) {
+      if (!e.alive || !e.spotted) continue;
+      const [ex, ey] = toRadar(e.position.x, e.position.z);
+      ctx.fillStyle = '#ff4747';
+      ctx.fillRect(ex - 2.6, ey - 2.6, 5.2, 5.2);
+    }
+
+    // PvP Bots
+    for (const b of params.pvpBots || []) {
+      if (!b.alive) continue;
+      const friendly = params.mpMode === 'tdm' && b.mpTeam === params.localTeam;
+      if (!friendly && !b.spotted) continue;
+      const [bx, by] = toRadar(b.position.x, b.position.z);
+      ctx.fillStyle = friendly ? '#57d6ff' : '#ff4747';
+      ctx.beginPath();
+      ctx.arc(bx, by, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Remote Human Operators
+    for (const rp of params.remotePlayers || []) {
+      if (!rp.alive && !rp.downed) continue;
+      const friendly = params.mpMode === 'coop' || (params.mpMode === 'tdm' && rp.team === params.localTeam);
+      if (!friendly && !rp.spotted) continue;
+      const [rx, ry] = toRadar(rp.position.x, rp.position.z);
+      ctx.fillStyle = friendly ? '#58ff95' : '#ff4747';
+      ctx.beginPath();
+      ctx.arc(rx, ry, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Player FOV cone & arrow at center
+    ctx.fillStyle = 'rgba(87, 214, 255, 0.16)';
+    ctx.beginPath();
+    ctx.moveTo(half, half);
+    ctx.arc(half, half, 34, -Math.PI / 2 - 0.5, -Math.PI / 2 + 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(half, half - 6);
+    ctx.lineTo(half + 4.5, half + 4);
+    ctx.lineTo(half - 4.5, half + 4);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
   }
 
   private updateWorldMarkers(params: {
@@ -450,6 +637,8 @@ export class HUDController {
     remotePlayers?: RemotePlayerEntity[];
     mpMode?: MultiplayerMode | null;
     localTeam?: MultiplayerTeam;
+    dangerGrenades?: THREE.Vector3[];
+    pvpBots?: (SoldierEntity & { mpTeam: MultiplayerTeam })[];
   }): void {
     const items: WorldMarkerItem[] = [];
 
@@ -512,6 +701,30 @@ export class HUDController {
         label: params.orderMarkerLabel,
       });
     }
+
+    for (const b of params.pvpBots || []) {
+      if (!b.alive) continue;
+      const friendly = params.mpMode === 'tdm' && b.mpTeam === params.localTeam;
+      if (friendly || b.spotted) {
+        items.push({
+          id: `m_bot_${b.id}`,
+          kind: friendly ? 'ghost' : 'enemy',
+          worldPos: b.position.clone().add(new THREE.Vector3(0, 2.1, 0)),
+          label: b.callsign,
+        });
+      }
+    }
+
+    (params.dangerGrenades || []).forEach((gp, idx) => {
+      if (params.playerPos.distanceTo(gp) < 16) {
+        items.push({
+          id: `m_frag_${idx}`,
+          kind: 'grenade',
+          worldPos: gp.clone().add(new THREE.Vector3(0, 0.55, 0)),
+          label: 'FRAG!',
+        });
+      }
+    });
 
     const activeIds = new Set<string>();
     const w = window.innerWidth;

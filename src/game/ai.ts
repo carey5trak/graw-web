@@ -1,5 +1,14 @@
 import * as THREE from 'three';
-import { BoxCollider, CoverNode, DestructibleProp, SoldierEntity, SquadOrderType } from './types';
+import {
+  BoxCollider,
+  CoverNode,
+  DestructibleProp,
+  MultiplayerMode,
+  MultiplayerTeam,
+  RemotePlayerEntity,
+  SoldierEntity,
+  SquadOrderType,
+} from './types';
 import { hasLineOfSight, resolveCircleColliders } from './world';
 
 export interface AIShotEvent {
@@ -8,6 +17,7 @@ export interface AIShotEvent {
   to: THREE.Vector3;
   hitPlayer: boolean;
   hitEntity: SoldierEntity | null;
+  hitRemotePlayer?: RemotePlayerEntity | null;
   hitProp: DestructibleProp | null;
   damage: number;
   tracerColor: number;
@@ -26,7 +36,9 @@ export interface AIUpdateContext {
   coverNodes: CoverNode[];
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   uavActive: boolean;
+  isSmokeBlocked?: (from: THREE.Vector3, to: THREE.Vector3) => boolean;
   onShot: (ev: AIShotEvent) => void;
+  onEnemyGrenade?: (origin: THREE.Vector3, dir: THREE.Vector3) => void;
   onRadio: (speaker: string, msg: string, tone?: 'cyan' | 'amber' | 'red') => void;
 }
 
@@ -275,7 +287,10 @@ export class AIController {
       const pDist = e.position.distanceTo(ctx.playerPos);
       if (pDist <= e.engagementRange) {
         const pEye = ctx.playerPos.clone().add(new THREE.Vector3(0, ctx.playerCrouching ? 1.05 : 1.52, 0));
-        if (hasLineOfSight(eEye, pEye, ctx.colliders, false)) {
+        if (
+          hasLineOfSight(eEye, pEye, ctx.colliders, false) &&
+          !ctx.isSmokeBlocked?.(eEye, pEye)
+        ) {
           target = { pos: ctx.playerPos, isPlayer: true, entity: null, dist: pDist };
         }
       }
@@ -286,7 +301,10 @@ export class AIController {
       const gDist = e.position.distanceTo(g.position);
       if (gDist <= e.engagementRange && (!target || gDist < target.dist * 0.85)) {
         const gEye = g.position.clone().add(new THREE.Vector3(0, g.crouching ? 1.05 : 1.45, 0));
-        if (hasLineOfSight(eEye, gEye, ctx.colliders, false)) {
+        if (
+          hasLineOfSight(eEye, gEye, ctx.colliders, false) &&
+          !ctx.isSmokeBlocked?.(eEye, gEye)
+        ) {
           target = { pos: g.position, isPlayer: false, entity: g, dist: gDist };
         }
       }
@@ -326,6 +344,26 @@ export class AIController {
       }
 
       e.crouching = !moving && e.role !== 'heavy' && target.dist > 14;
+
+      // Elite & Heavy enemies occasionally lob tactical frag grenades when player is at mid-range!
+      e.voiceCooldown = Math.max(0, e.voiceCooldown - ctx.dt);
+      if (
+        ctx.onEnemyGrenade &&
+        target.isPlayer &&
+        (e.role === 'elite' || e.role === 'heavy') &&
+        target.dist > 11 &&
+        target.dist < 26 &&
+        e.voiceCooldown <= 0
+      ) {
+        e.voiceCooldown = 14 + Math.random() * 8;
+        if (Math.random() < 0.45) {
+          const throwOrig = e.position.clone().add(new THREE.Vector3(0, 1.5, 0));
+          const throwDir = target.pos.clone().sub(e.position).normalize();
+          throwDir.y = 0.22;
+          throwDir.normalize();
+          ctx.onEnemyGrenade(throwOrig, throwDir);
+        }
+      }
 
       // Fire disciplined bursts
       if (e.fireCooldown <= 0) {
@@ -393,7 +431,7 @@ export class AIController {
 
       if (ctx.playerAlive && gunPos.distanceTo(ctx.playerPos) < 56) {
         const pEye = ctx.playerPos.clone().add(new THREE.Vector3(0, ctx.playerCrouching ? 1.0 : 1.5, 0));
-        if (hasLineOfSight(gunPos, pEye, ctx.colliders, false)) {
+        if (hasLineOfSight(gunPos, pEye, ctx.colliders, false) && !ctx.isSmokeBlocked?.(gunPos, pEye)) {
           targetPos = pEye;
           targetIsPlayer = true;
         }
@@ -403,7 +441,7 @@ export class AIController {
           if (!g.alive || g.downed) continue;
           if (gunPos.distanceTo(g.position) < 52) {
             const gEye = g.position.clone().add(new THREE.Vector3(0, 1.35, 0));
-            if (hasLineOfSight(gunPos, gEye, ctx.colliders, false)) {
+            if (hasLineOfSight(gunPos, gEye, ctx.colliders, false) && !ctx.isSmokeBlocked?.(gunPos, gEye)) {
               targetPos = gEye;
               targetEntity = g;
               break;
@@ -531,6 +569,164 @@ export class AIController {
       s.mesh.scale.setScalar(1 + s.hitFlashTimer * 0.35);
     } else {
       s.mesh.scale.setScalar(1);
+    }
+  }
+
+  public updatePvpBots(params: {
+    dt: number;
+    bots: (SoldierEntity & { mpTeam: MultiplayerTeam; respawnTimer: number })[];
+    mode: MultiplayerMode;
+    localTeam: MultiplayerTeam;
+    playerPos: THREE.Vector3;
+    playerAlive: boolean;
+    playerCrouching: boolean;
+    remotePlayers: RemotePlayerEntity[];
+    colliders: BoxCollider[];
+    coverNodes: CoverNode[];
+    bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+    uavActive: boolean;
+    isSmokeBlocked?: (from: THREE.Vector3, to: THREE.Vector3) => boolean;
+    onBotRespawn: (bot: SoldierEntity & { mpTeam: MultiplayerTeam; respawnTimer: number }) => void;
+    onShot: (ev: AIShotEvent) => void;
+  }): void {
+    const { dt, bots, mode } = params;
+    const dummyCtx: AIUpdateContext = {
+      dt,
+      playerPos: params.playerPos,
+      playerYaw: 0,
+      playerCrouching: params.playerCrouching,
+      playerAlive: params.playerAlive,
+      ghosts: bots,
+      enemies: [],
+      destructibles: [],
+      colliders: params.colliders,
+      coverNodes: params.coverNodes,
+      bounds: params.bounds,
+      uavActive: params.uavActive,
+      onShot: params.onShot,
+      onRadio: () => {},
+    };
+
+    for (const bot of bots) {
+      if (!bot.alive) {
+        bot.respawnTimer -= dt;
+        if (bot.respawnTimer <= 0) {
+          params.onBotRespawn(bot);
+        }
+        continue;
+      }
+
+      bot.fireCooldown = Math.max(0, bot.fireCooldown - dt);
+      const isFriendlyToLocal = mode === 'tdm' && bot.mpTeam === params.localTeam;
+      if (isFriendlyToLocal || params.uavActive) {
+        bot.spotted = true;
+        bot.spottedTimer = 1.5;
+      } else {
+        bot.spottedTimer = Math.max(0, bot.spottedTimer - dt);
+        if (bot.spottedTimer <= 0) bot.spotted = false;
+      }
+
+      const eye = bot.position.clone().add(new THREE.Vector3(0, 1.45, 0));
+      let bestTargetPos: THREE.Vector3 | null = null;
+      let bestTargetPlayer = false;
+      let bestTargetBot: SoldierEntity | null = null;
+      let bestTargetRemote: RemotePlayerEntity | null = null;
+      let bestDist = 62;
+
+      // Check local player
+      if (params.playerAlive && (mode === 'ffa' || bot.mpTeam !== params.localTeam)) {
+        const d = bot.position.distanceTo(params.playerPos);
+        if (d < bestDist) {
+          const pEye = params.playerPos.clone().add(new THREE.Vector3(0, params.playerCrouching ? 1.0 : 1.5, 0));
+          if (hasLineOfSight(eye, pEye, params.colliders, false) && !params.isSmokeBlocked?.(eye, pEye)) {
+            bestDist = d;
+            bestTargetPos = params.playerPos;
+            bestTargetPlayer = true;
+          }
+        }
+      }
+
+      // Check remote human players
+      for (const rp of params.remotePlayers) {
+        if (!rp.alive) continue;
+        if (mode === 'tdm' && rp.team === bot.mpTeam) continue;
+        const d = bot.position.distanceTo(rp.position);
+        if (d < bestDist) {
+          const rEye = rp.position.clone().add(new THREE.Vector3(0, rp.crouching ? 1.05 : 1.5, 0));
+          if (hasLineOfSight(eye, rEye, params.colliders, false) && !params.isSmokeBlocked?.(eye, rEye)) {
+            bestDist = d;
+            bestTargetPos = rp.position;
+            bestTargetPlayer = false;
+            bestTargetBot = null;
+            bestTargetRemote = rp;
+          }
+        }
+      }
+
+      // Check other bots
+      for (const other of bots) {
+        if (other.id === bot.id || !other.alive) continue;
+        if (mode === 'tdm' && other.mpTeam === bot.mpTeam) continue;
+        const d = bot.position.distanceTo(other.position);
+        if (d < bestDist) {
+          const oEye = other.position.clone().add(new THREE.Vector3(0, 1.4, 0));
+          if (hasLineOfSight(eye, oEye, params.colliders, false) && !params.isSmokeBlocked?.(eye, oEye)) {
+            bestDist = d;
+            bestTargetPos = other.position;
+            bestTargetPlayer = false;
+            bestTargetRemote = null;
+            bestTargetBot = other;
+          }
+        }
+      }
+
+      let moving = false;
+      if (bestTargetPos) {
+        const look = bestTargetPos.clone().sub(bot.position);
+        bot.yaw = angleLerp(bot.yaw, Math.atan2(look.x, look.z), dt * 8);
+        if (bestDist > 22) {
+          moving = this.moveEntityToward(bot, bestTargetPos, bot.speed, dummyCtx);
+        }
+        bot.crouching = !moving && bestDist > 14;
+        if (bot.fireCooldown <= 0) {
+          bot.fireCooldown = 0.24 + Math.random() * 0.35;
+          const muzzle = new THREE.Vector3();
+          bot.muzzlePoint.getWorldPosition(muzzle);
+          const hit = Math.random() < (bestTargetPlayer ? 0.36 : 0.5);
+          const aim = bestTargetPos.clone().add(new THREE.Vector3(0, 1.25, 0));
+          if (!hit) {
+            aim.x += (Math.random() - 0.5) * 2.2;
+            aim.y += (Math.random() - 0.5) * 1.2;
+            aim.z += (Math.random() - 0.5) * 2.2;
+          }
+          params.onShot({
+            shooter: bot,
+            from: muzzle,
+            to: aim,
+            hitPlayer: hit && bestTargetPlayer,
+            hitEntity: hit ? bestTargetBot : null,
+            hitRemotePlayer: hit ? bestTargetRemote : null,
+            hitProp: null,
+            damage: 14,
+            tracerColor: bot.mpTeam === 'ghost' ? 0x72e2ff : 0xff6b45,
+          });
+        }
+      } else {
+        // Roam toward center / random tactical waypoints
+        if (!bot.targetPos || bot.position.distanceTo(bot.targetPos) < 2.2) {
+          bot.targetPos = new THREE.Vector3(
+            (Math.random() - 0.5) * (params.bounds.maxX - params.bounds.minX) * 0.55,
+            0,
+            (Math.random() - 0.5) * (params.bounds.maxZ - params.bounds.minZ) * 0.55
+          );
+        }
+        moving = this.moveEntityToward(bot, bot.targetPos, bot.speed * 0.85, dummyCtx);
+        const d = bot.targetPos.clone().sub(bot.position);
+        bot.yaw = angleLerp(bot.yaw, Math.atan2(d.x, d.z), dt * 5);
+        bot.crouching = false;
+      }
+
+      this.animateSoldier(bot, moving, dt);
     }
   }
 }

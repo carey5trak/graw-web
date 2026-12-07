@@ -77,6 +77,7 @@ export function attachMultiplayerServer(httpServer, path = '/mp') {
       missionId: room.missionId,
       difficulty: room.difficulty,
       scoreLimit: room.scoreLimit,
+      botCount: room.botCount || 0,
       status: room.status,
       playerCount: room.players.size,
       maxPlayers: room.mode === 'coop' ? 4 : 8,
@@ -259,6 +260,7 @@ export function attachMultiplayerServer(httpServer, path = '/mp') {
             missionId: safeStr(msg.missionId, 32, 'op01_contact'),
             difficulty: ['normal', 'veteran', 'ghost'].includes(msg.difficulty) ? msg.difficulty : 'normal',
             scoreLimit: Math.max(5, Math.min(50, Number(msg.scoreLimit) || 15)),
+            botCount: Math.max(0, Math.min(6, Number(msg.botCount) || 0)),
             status: 'lobby',
             hostId: client.id,
             scores: { ghost: 0, rebel: 0 },
@@ -355,6 +357,7 @@ export function attachMultiplayerServer(httpServer, path = '/mp') {
           if (typeof msg.missionId === 'string') room.missionId = safeStr(msg.missionId, 32, room.missionId);
           if (['normal', 'veteran', 'ghost'].includes(msg.difficulty)) room.difficulty = msg.difficulty;
           if (msg.scoreLimit) room.scoreLimit = Math.max(5, Math.min(50, Number(msg.scoreLimit) || 15));
+          if (msg.botCount !== undefined) room.botCount = Math.max(0, Math.min(6, Number(msg.botCount) || 0));
           broadcastRoom(room, { type: 'room_state', room: serializeRoomState(room) });
           broadcastRoomList();
           break;
@@ -458,6 +461,7 @@ export function attachMultiplayerServer(httpServer, path = '/mp') {
         }
 
         case 'grenade':
+        case 'smoke':
         case 'artillery':
         case 'uav': {
           const room = rooms.get(client.roomCode);
@@ -472,6 +476,37 @@ export function attachMultiplayerServer(httpServer, path = '/mp') {
             },
             client.id
           );
+          break;
+        }
+
+        case 'bot_kill_event': {
+          const room = rooms.get(client.roomCode);
+          if (!room || room.status !== 'playing' || room.hostId !== client.id) return;
+          if (room.mode === 'tdm') {
+            if (msg.killerTeam === 'ghost') room.scores.ghost++;
+            else if (msg.killerTeam === 'rebel') room.scores.rebel++;
+          }
+          if (msg.killerPlayerId) {
+            const kp = room.players.get(msg.killerPlayerId);
+            if (kp) {
+              kp.kills++;
+              if (msg.headshot) kp.headshots++;
+            }
+          }
+          broadcastRoom(room, {
+            type: 'kill_event',
+            killerId: msg.killerPlayerId || 'bot',
+            killerCallsign: safeStr(msg.killerCallsign, 18, 'BOT'),
+            killerTeam: msg.killerTeam || 'ghost',
+            victimId: msg.victimId || 'bot',
+            victimCallsign: safeStr(msg.victimCallsign, 18, 'BOT'),
+            victimTeam: msg.victimTeam || 'rebel',
+            weaponId: msg.weaponId || 'scarl',
+            headshot: !!msg.headshot,
+            scores: room.scores,
+          });
+          broadcastRoom(room, { type: 'room_state', room: serializeRoomState(room) });
+          checkMatchVictory(room);
           break;
         }
 

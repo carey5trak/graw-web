@@ -2,7 +2,14 @@ import * as THREE from 'three';
 import { AIController, AIShotEvent } from './ai';
 import { SoundEngine } from './audio';
 import { EffectsManager } from './effects';
-import { buildUavDroneMesh, createEnemyEntity, createGhostSquad, createRemotePlayerEntity } from './entities';
+import {
+  buildUavDroneMesh,
+  createEnemyEntity,
+  createGhostSquad,
+  createPvpBotEntity,
+  createRemotePlayerEntity,
+  createSupplyPickupMesh,
+} from './entities';
 import { HUDController } from './hud';
 import { MISSIONS } from './levels';
 import { MultiplayerClient } from './net';
@@ -10,19 +17,28 @@ import {
   CrossComFeedMode,
   DestructibleProp,
   Difficulty,
+  GameSettings,
   MissionDef,
   MissionStats,
   MultiplayerMode,
   MultiplayerTeam,
   ObjectiveState,
+  PrimaryRifleId,
   RemotePlayerEntity,
   RoomState,
   SoldierEntity,
   SquadOrderType,
+  SupplyPickup,
   WeaponId,
   WeaponRuntime,
 } from './types';
-import { buildWeaponViewModel, createInitialArsenal, WEAPON_ORDER, WeaponViewModel } from './weapons';
+import {
+  ALL_WEAPON_IDS,
+  buildWeaponViewModel,
+  createInitialArsenal,
+  getLoadoutSlots,
+  WeaponViewModel,
+} from './weapons';
 import { BuiltWorld, hasLineOfSight, raycastColliders, resolveCircleColliders, WorldBuilder } from './world';
 
 const MP_SPAWNS: Record<
@@ -49,12 +65,37 @@ const MP_SPAWNS: Record<
     rebel: [[0, 0, -50], [-9, 0, -46], [9, 0, -46], [0, 0, -40]],
     ffa: [[0, 0, 54], [0, 0, -50], [-26, 0, 8], [26, 0, 8], [-10, 0, -24], [10, 0, 24]],
   },
+  op05_fortress: {
+    ghost: [[0, 0, 54], [-7, 0, 52], [7, 0, 52], [0, 0, 48]],
+    rebel: [[0, 0, -48], [-10, 0, -44], [10, 0, -44], [0, 0, -38]],
+    ffa: [[0, 0, 54], [0, 0, -48], [-32, 0, 14], [32, 0, 14], [-30, 0, -24], [30, 0, -24]],
+  },
+};
+
+const BOT_CALLSIGNS = ['BOT-VIPER', 'BOT-HAWK', 'BOT-COBRA', 'BOT-RAVEN', 'BOT-WOLF', 'BOT-APEX'];
+
+export const DEFAULT_SETTINGS: GameSettings = {
+  sensitivity: 1.0,
+  invertY: false,
+  fov: 74,
+  volume: 0.6,
+  muted: false,
+  highQuality: true,
+  showMiniRadar: true,
 };
 
 function lerpAngle(a: number, b: number, t: number): number {
   let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
   if (diff < -Math.PI) diff += Math.PI * 2;
   return a + diff * Math.min(1, t);
+}
+
+function pointToSegmentDistance(p: THREE.Vector3, a: THREE.Vector3, b: THREE.Vector3): number {
+  const ab = b.clone().sub(a);
+  const lenSq = ab.lengthSq();
+  if (lenSq < 0.0001) return p.distanceTo(a);
+  const t = Math.max(0, Math.min(1, p.clone().sub(a).dot(ab) / lenSq));
+  return p.distanceTo(a.clone().addScaledVector(ab, t));
 }
 
 export class GameEngine {
@@ -67,6 +108,7 @@ export class GameEngine {
   public sound = new SoundEngine();
   public hud = new HUDController();
 
+  private settings: GameSettings = { ...DEFAULT_SETTINGS };
   private world: BuiltWorld | null = null;
   private effects: EffectsManager | null = null;
   private mission: MissionDef = MISSIONS[0];
@@ -78,6 +120,7 @@ export class GameEngine {
   private roomState: RoomState | null = null;
   private localTeam: MultiplayerTeam = 'ghost';
   private remotePlayers = new Map<string, RemotePlayerEntity>();
+  private pvpBots: (SoldierEntity & { mpTeam: MultiplayerTeam; respawnTimer: number })[] = [];
   private netSendTimer = 0;
   private coopSyncTimer = 0;
   private respawnTimer = 0;
@@ -85,10 +128,11 @@ export class GameEngine {
   private playerDowned = false;
   public chatOpen = false;
 
-  // Entities
+  // Entities & Pickups
   private ghosts: SoldierEntity[] = [];
   private enemies: SoldierEntity[] = [];
   private objectives: ObjectiveState[] = [];
+  private pickups: SupplyPickup[] = [];
   private uavMesh: THREE.Group | null = null;
   private uavOrbitAngle = 0;
 
@@ -105,11 +149,15 @@ export class GameEngine {
   private currentLean = 0;
   private medkits = 2;
   private grenades = 3;
+  private smokes = 2;
   private stepTimer = 0;
   private bobPhase = 0;
+  private heartbeatTimer = 0;
   private isPlayerMoving = false;
+  private isPlayerSprinting = false;
 
-  // Weapons & Viewmodel
+  // Weapons & Viewmodel Juice
+  private loadoutSlots: WeaponId[] = getLoadoutSlots('scarl');
   private arsenal: Record<WeaponId, WeaponRuntime> = createInitialArsenal();
   private currentWeaponId: WeaponId = 'scarl';
   private viewModels = new Map<WeaponId, WeaponViewModel>();
@@ -117,8 +165,12 @@ export class GameEngine {
   private muzzleLight = new THREE.PointLight(0xffbb55, 0, 9);
   private muzzleFlashTimer = 0;
   private adsAlpha = 0;
+  private sprintAlpha = 0;
   private recoilKickZ = 0;
   private recoilKickPitch = 0;
+  private boltKick = 0;
+  private swayX = 0;
+  private swayY = 0;
   private screenShake = 0;
   private triggerPulled = false;
 
@@ -134,7 +186,7 @@ export class GameEngine {
   private orderMarkerLabel = '';
   private orderMarkerTimer = 0;
 
-  // Stats & Lifecycle
+  // Stats, Telemetry & Lifecycle
   private running = false;
   private paused = false;
   private tacMapOpen = false;
@@ -146,6 +198,8 @@ export class GameEngine {
   private shotsHit = 0;
   private animFrameId = 0;
   private lastTime = 0;
+  private fpsSmoothed = 60;
+  private telemetryTimer = 0;
 
   // Input state
   private keys = new Set<string>();
@@ -168,14 +222,14 @@ export class GameEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.08, 340);
+    this.camera = new THREE.PerspectiveCamera(this.settings.fov, window.innerWidth / window.innerHeight, 0.08, 340);
     this.pipCamera = new THREE.PerspectiveCamera(58, 264 / 156, 0.2, 260);
 
     this.camera.add(this.weaponPivot);
     this.muzzleLight.position.set(0.2, -0.1, -0.7);
     this.camera.add(this.muzzleLight);
 
-    for (const id of WEAPON_ORDER) {
+    for (const id of ALL_WEAPON_IDS) {
       const vm = buildWeaponViewModel(id);
       vm.root.visible = false;
       this.weaponPivot.add(vm.root);
@@ -183,6 +237,19 @@ export class GameEngine {
     }
 
     this.bindEvents();
+  }
+
+  public applySettings(next: GameSettings): void {
+    this.settings = { ...next };
+    this.sound.setVolume(next.volume, next.muted);
+    this.renderer.shadowMap.enabled = next.highQuality;
+    this.renderer.setPixelRatio(next.highQuality ? Math.min(window.devicePixelRatio, 2) : 1);
+    if (this.effects) this.effects.highQuality = next.highQuality;
+    this.hud.setMiniRadarVisible(next.showMiniRadar);
+    if (this.adsAlpha < 0.05) {
+      this.camera.fov = next.fov;
+      this.camera.updateProjectionMatrix();
+    }
   }
 
   public get isMultiplayer(): boolean {
@@ -217,13 +284,19 @@ export class GameEngine {
       if (!this.running || this.paused || this.tacMapOpen || this.chatOpen || this.missionEnded) return;
       if (document.pointerLockElement !== this.renderer.domElement) return;
       const w = this.arsenal[this.currentWeaponId];
-      const sens = this.mouseDownRight
+      const baseSens = this.mouseDownRight
         ? w.spec.hasScopeOverlay
           ? 0.00055
           : 0.0012
         : 0.0021;
+      const sens = baseSens * this.settings.sensitivity;
+      const ySign = this.settings.invertY ? -1 : 1;
       this.playerYaw -= e.movementX * sens;
-      this.playerPitch = Math.max(-1.38, Math.min(1.38, this.playerPitch - e.movementY * sens));
+      this.playerPitch = Math.max(-1.38, Math.min(1.38, this.playerPitch - e.movementY * sens * ySign));
+
+      // Subtle weapon lag sway
+      this.swayX = Math.max(-0.028, Math.min(0.028, this.swayX - e.movementX * 0.00014));
+      this.swayY = Math.max(-0.022, Math.min(0.022, this.swayY + e.movementY * 0.00014));
     });
 
     document.addEventListener('mousedown', (e) => {
@@ -258,9 +331,9 @@ export class GameEngine {
       'wheel',
       (e) => {
         if (!this.running || this.paused || this.tacMapOpen || this.chatOpen || this.missionEnded) return;
-        const idx = WEAPON_ORDER.indexOf(this.currentWeaponId);
+        const idx = this.loadoutSlots.indexOf(this.currentWeaponId);
         const dir = e.deltaY > 0 ? 1 : -1;
-        const next = WEAPON_ORDER[(idx + dir + WEAPON_ORDER.length) % WEAPON_ORDER.length];
+        const next = this.loadoutSlots[(idx + dir + this.loadoutSlots.length) % this.loadoutSlots.length];
         this.switchWeapon(next);
       },
       { passive: true }
@@ -294,13 +367,14 @@ export class GameEngine {
       if (this.paused || this.tacMapOpen || this.missionEnded) return;
       if (!this.playerAlive || this.playerDowned) return;
 
-      if (code === 'Digit1') this.switchWeapon('scarl');
-      else if (code === 'Digit2') this.switchWeapon('mp5sd');
-      else if (code === 'Digit3') this.switchWeapon('barrett');
-      else if (code === 'Digit4') this.switchWeapon('beretta');
+      if (code === 'Digit1') this.switchWeapon(this.loadoutSlots[0]);
+      else if (code === 'Digit2') this.switchWeapon(this.loadoutSlots[1]);
+      else if (code === 'Digit3') this.switchWeapon(this.loadoutSlots[2]);
+      else if (code === 'Digit4') this.switchWeapon(this.loadoutSlots[3]);
       else if (code === 'KeyR') this.startReload();
       else if (code === 'KeyB') this.toggleFireMode();
-      else if (code === 'KeyG') this.throwPlayerGrenade();
+      else if (code === 'KeyG') this.throwPlayerGrenade('frag');
+      else if (code === 'KeyZ') this.throwPlayerGrenade('smoke');
       else if (code === 'ControlLeft' || code === 'ControlRight' || code === 'KeyC') {
         this.crouching = !this.crouching;
       } else if (code === 'KeyN') this.toggleNvg();
@@ -382,18 +456,18 @@ export class GameEngine {
   // =========================================================================
   // MISSION & MULTIPLAYER LIFECYCLE
   // =========================================================================
-  public startMission(mission: MissionDef, startWeapon: WeaponId, difficulty: Difficulty): void {
+  public startMission(mission: MissionDef, primaryRifle: PrimaryRifleId, difficulty: Difficulty): void {
     this.mpMode = null;
     this.net = null;
     this.roomState = null;
     this.localTeam = 'ghost';
-    this.initSceneForMatch(mission, startWeapon, difficulty, null);
+    this.initSceneForMatch(mission, primaryRifle, difficulty, null);
   }
 
   public startMultiplayerMatch(
     net: MultiplayerClient,
     room: RoomState,
-    startWeapon: WeaponId
+    primaryRifle: PrimaryRifleId
   ): void {
     this.net = net;
     this.mpMode = room.mode;
@@ -401,37 +475,38 @@ export class GameEngine {
     const me = room.players.find((p) => p.id === net.selfId);
     this.localTeam = me?.team ?? 'ghost';
     const mission = MISSIONS.find((m) => m.id === room.missionId) || MISSIONS[0];
-    this.initSceneForMatch(mission, startWeapon, room.difficulty, room);
+    this.initSceneForMatch(mission, primaryRifle, room.difficulty, room);
   }
 
   private initSceneForMatch(
     mission: MissionDef,
-    startWeapon: WeaponId,
+    primaryRifle: PrimaryRifleId,
     difficulty: Difficulty,
     room: RoomState | null
   ): void {
     this.stop();
     this.sound.unlock();
+    this.sound.setVolume(this.settings.volume, this.settings.muted);
 
     this.mission = mission;
     this.difficulty = difficulty;
     this.mpMode = room ? room.mode : null;
     this.roomState = room;
 
-    // Reset scene
     while (this.scene.children.length > 0) {
       this.scene.remove(this.scene.children[0]);
     }
     this.remotePlayers.clear();
+    this.pvpBots = [];
+    this.pickups = [];
+
     this.scene.fog = new THREE.Fog(mission.fogHex, mission.fogNear, mission.fogFar);
     this.scene.background = new THREE.Color(mission.fogHex);
     this.scene.add(this.camera);
 
-    // Build 3D World
     this.world = this.worldBuilder.build(mission);
     this.scene.add(this.world.group);
 
-    // In TDM/FFA, hide Co-op mission objective props (mortars/caches/radars/generators/technicals) so maps are crisp PvP arenas while keeping explosive barrels & crates!
     if (this.mpMode === 'tdm' || this.mpMode === 'ffa') {
       for (const prop of this.world.destructibles) {
         if (prop.kind !== 'barrel' && prop.kind !== 'crate') {
@@ -446,13 +521,12 @@ export class GameEngine {
     }
 
     this.effects = new EffectsManager(this.scene);
+    this.effects.highQuality = this.settings.highQuality;
 
-    // UAV Cypher Drone mesh
     this.uavMesh = buildUavDroneMesh();
     this.uavMesh.position.set(0, 34, 0);
     this.scene.add(this.uavMesh);
 
-    // Pick Spawn Position
     this.spawnPlayerAtModePoint();
     this.playerVelY = 0;
     this.playerPitch = 0;
@@ -465,18 +539,19 @@ export class GameEngine {
     this.currentLean = 0;
     this.medkits = this.mpMode === 'tdm' || this.mpMode === 'ffa' ? 1 : difficulty === 'ghost' ? 2 : 3;
     this.grenades = 3;
+    this.smokes = 2;
 
-    // Weapons
+    // Loadout slots (Slot 1 = selected primary rifle: SCAR-L, CRYE MR-C, or M249 SAW)
+    this.loadoutSlots = getLoadoutSlots(primaryRifle);
+    this.hud.setLoadoutSlots(this.loadoutSlots);
     this.arsenal = createInitialArsenal();
-    this.switchWeapon(startWeapon, true);
+    this.switchWeapon(primaryRifle, true);
 
-    // Spawn AI Ghosts & Enemies based on mode
     this.ghosts = [];
     this.enemies = [];
     this.objectives = [];
 
     if (!this.mpMode) {
-      // Singleplayer Campaign
       this.ghosts = createGhostSquad(mission.playerSpawn);
       for (const g of this.ghosts) this.scene.add(g.mesh);
       this.enemies = mission.enemies.map((ed) => {
@@ -491,8 +566,6 @@ export class GameEngine {
         progress: 0,
       }));
     } else if (this.mpMode === 'coop') {
-      // Co-op Campaign: all players get identical enemy & objective instances; Host simulates AI!
-      // If solo in a Co-op room, give Host AI Ghosts until human teammates join.
       if (this.net?.isHost && (room?.players.length ?? 1) === 1) {
         this.ghosts = createGhostSquad(mission.playerSpawn);
         for (const g of this.ghosts) this.scene.add(g.mesh);
@@ -508,9 +581,20 @@ export class GameEngine {
         active: idx === 0,
         progress: 0,
       }));
+    } else if ((this.mpMode === 'tdm' || this.mpMode === 'ffa') && room && (room.botCount ?? 0) > 0 && this.net?.isHost) {
+      // Spawn AI Bot Fill for TDM / FFA!
+      const pool = MP_SPAWNS[mission.id] || MP_SPAWNS.op01_contact;
+      const count = Math.min(6, room.botCount ?? 0);
+      for (let i = 0; i < count; i++) {
+        const team: MultiplayerTeam = this.mpMode === 'ffa' ? 'ffa' : i % 2 === 0 ? 'rebel' : 'ghost';
+        const spawns = team === 'ghost' ? pool.ghost : team === 'rebel' ? pool.rebel : pool.ffa;
+        const pt = spawns[i % spawns.length];
+        const bot = createPvpBotEntity(`bot_${i}`, BOT_CALLSIGNS[i % BOT_CALLSIGNS.length], team, pt);
+        this.scene.add(bot.mesh);
+        this.pvpBots.push(bot);
+      }
     }
 
-    // Create initial remote player meshes for players already in room
     if (room && this.net) {
       for (const rp of room.players) {
         if (rp.id !== this.net.selfId) {
@@ -519,7 +603,6 @@ export class GameEngine {
       }
     }
 
-    // Reset Support & Stats
     this.selectedGhost = 'all';
     this.ccFeedMode = 'uav';
     this.uavActive = false;
@@ -530,6 +613,7 @@ export class GameEngine {
     this.hud.setNvgActive(false);
     this.hud.setScopeOverlay(false);
     this.hud.setRespawnState(false, 0, '');
+    this.hud.setMiniRadarVisible(this.settings.showMiniRadar);
     this.hud.clearRadio();
     this.orderMarkerPos = null;
     this.orderMarkerTimer = 0;
@@ -549,22 +633,23 @@ export class GameEngine {
     this.sound.playRadioBeep('objective');
 
     if (this.mpMode === 'tdm') {
+      const botNote = this.pvpBots.length > 0 ? ` + ${this.pvpBots.length} AI BOTS` : '';
       this.hud.pushRadio(
         'CROSS-COM',
-        `TDM LIVE (${room?.code}) — You are ${this.localTeam === 'ghost' ? 'GHOST TEAM' : 'AGUILA REBELS'}. First to ${room?.scoreLimit} kills!`,
+        `TDM LIVE (${room?.code}${botNote}) — ${this.localTeam === 'ghost' ? 'GHOST TEAM' : 'AGUILA REBELS'}. Goal: ${room?.scoreLimit} kills!`,
         'amber'
       );
-      this.hud.pushRadio('SYSTEM', 'Press [ENTER] for radio chat · [M/TAB] for Scoreboard & TacMap.', 'cyan');
+      this.hud.pushRadio('SYSTEM', '[Z] Smoke Grenade · [ENTER] Radio Chat · [M/TAB] Scoreboard.', 'cyan');
     } else if (this.mpMode === 'ffa') {
-      this.hud.pushRadio('CROSS-COM', `FREE-FOR-ALL LIVE (${room?.code}) — First operator to ${room?.scoreLimit} kills wins!`, 'amber');
+      this.hud.pushRadio('CROSS-COM', `FREE-FOR-ALL LIVE (${room?.code}) — First to ${room?.scoreLimit} kills wins!`, 'amber');
     } else if (this.mpMode === 'coop') {
-      this.hud.pushRadio('OVERLORD', `CO-OP ${mission.code}: ${mission.objectives[0].title}. Press [H] near downed teammates to revive!`, 'amber');
+      this.hud.pushRadio('OVERLORD', `CO-OP ${mission.code}: ${mission.objectives[0].title}. Press [H] to revive downed teammates!`, 'amber');
     } else {
       this.hud.pushRadio('OVERLORD', `${mission.code} ${mission.title} is live. ${mission.objectives[0].title}.`, 'amber');
       if (mission.timeOfDay === 'night') {
-        this.hud.pushRadio('ALLEN', 'Visibility is zero out here — press [N] for Night Vision.', 'cyan');
+        this.hud.pushRadio('ALLEN', 'Visibility is zero — press [N] for Night Vision or [Z] for Smoke cover.', 'cyan');
       } else {
-        this.hud.pushRadio('ALLEN', 'Ghost Team on your six, Captain. Ready for orders [F].', 'cyan');
+        this.hud.pushRadio('ALLEN', 'Ghost Team ready for orders [F]. Press [Z] for M18 Smoke cover.', 'cyan');
       }
     }
 
@@ -593,7 +678,6 @@ export class GameEngine {
         ? pool.rebel
         : pool.ghost;
 
-    // Pick spawn farthest from hostile remote players
     let bestPt = candidates[Math.floor(Math.random() * candidates.length)];
     let bestMinDist = -1;
     for (const pt of candidates) {
@@ -604,6 +688,11 @@ export class GameEngine {
         if (this.mpMode === 'tdm' && rp.team === this.localTeam) continue;
         minD = Math.min(minD, v.distanceTo(rp.position));
       }
+      for (const b of this.pvpBots) {
+        if (!b.alive) continue;
+        if (this.mpMode === 'tdm' && b.mpTeam === this.localTeam) continue;
+        minD = Math.min(minD, v.distanceTo(b.position));
+      }
       if (minD > bestMinDist) {
         bestMinDist = minD;
         bestPt = pt;
@@ -611,12 +700,11 @@ export class GameEngine {
     }
 
     this.playerPos.set(bestPt[0], 0, bestPt[2]);
-    // Face inward toward map center (0, 0, 0)
     this.playerYaw = Math.atan2(-bestPt[0], -bestPt[2]) + Math.PI;
   }
 
   // =========================================================================
-  // MULTIPLAYER NETWORK HANDLERS (called from main.ts wiring)
+  // MULTIPLAYER NETWORK HANDLERS
   // =========================================================================
   public syncRoomState(room: RoomState): void {
     this.roomState = room;
@@ -706,10 +794,15 @@ export class GameEngine {
     if (!this.running || !this.effects) return;
     const from = new THREE.Vector3(...msg.from);
     const to = new THREE.Vector3(...msg.to);
+    this.effects.spawnWorldMuzzleFlash(from, msg.tracerColor || 0xffcc55);
     this.effects.spawnTracer(from, to, msg.tracerColor || 0xffdf7a, msg.weaponId === 'barrett' ? 0.036 : 0.022);
     const dist = this.playerPos.distanceTo(from);
     if (dist < 110) {
       this.sound.playGunshot(msg.weaponId, dist);
+    }
+    // Supersonic bullet whiz if bullet passed right past player's head!
+    if (this.playerAlive && pointToSegmentDistance(this.camera.position, from, to) < 2.2) {
+      this.sound.playBulletWhiz();
     }
     const rp = this.remotePlayers.get(msg.id);
     if (rp && msg.weaponId !== 'mp5sd') {
@@ -720,7 +813,12 @@ export class GameEngine {
 
   public handleRemoteGrenade(msg: { origin: [number, number, number]; dir: [number, number, number] }): void {
     if (!this.running || !this.effects) return;
-    this.effects.throwGrenade(new THREE.Vector3(...msg.origin), new THREE.Vector3(...msg.dir), true);
+    this.effects.throwGrenade(new THREE.Vector3(...msg.origin), new THREE.Vector3(...msg.dir), true, 'frag');
+  }
+
+  public handleRemoteSmoke(msg: { origin: [number, number, number]; dir: [number, number, number] }): void {
+    if (!this.running || !this.effects) return;
+    this.effects.throwGrenade(new THREE.Vector3(...msg.origin), new THREE.Vector3(...msg.dir), false, 'smoke');
   }
 
   public handleRemoteArtillery(msg: { callsign: string; target: [number, number, number] }): void {
@@ -1074,7 +1172,6 @@ export class GameEngine {
   }
 
   private useMedkitOrRevive(): void {
-    // 1. Revive downed remote Co-op teammate
     if (this.mpMode === 'coop' && this.net) {
       for (const rp of this.remotePlayers.values()) {
         if (rp.downed && rp.position.distanceTo(this.playerPos) < 5.5) {
@@ -1085,7 +1182,6 @@ export class GameEngine {
       }
     }
 
-    // 2. Revive downed AI Ghost
     for (const g of this.ghosts) {
       if (g.alive && g.downed && g.position.distanceTo(this.playerPos) < 5.5) {
         g.downed = false;
@@ -1098,7 +1194,6 @@ export class GameEngine {
       }
     }
 
-    // 3. Self medkit
     if (this.medkits > 0 && this.playerHp < this.playerMaxHp) {
       this.medkits--;
       this.playerHp = Math.min(this.playerMaxHp, this.playerHp + 65);
@@ -1107,32 +1202,61 @@ export class GameEngine {
     }
   }
 
-  private throwPlayerGrenade(): void {
-    if (this.grenades <= 0 || !this.effects) return;
-    this.grenades--;
+  private throwPlayerGrenade(kind: 'frag' | 'smoke'): void {
+    if (!this.effects) return;
+    if (kind === 'frag' && this.grenades <= 0) return;
+    if (kind === 'smoke' && this.smokes <= 0) return;
+    if (kind === 'frag') this.grenades--;
+    else this.smokes--;
+
     const dir = new THREE.Vector3();
     this.camera.getWorldDirection(dir);
     const start = this.camera.position.clone().addScaledVector(dir, 0.75);
-    this.effects.throwGrenade(start, dir, false);
+    this.effects.throwGrenade(start, dir, false, kind);
     this.sound.playRadioBeep('order');
-    this.hud.pushRadio('MITCHELL', 'Frag out!', 'amber');
+    this.hud.pushRadio('MITCHELL', kind === 'smoke' ? 'Deploying M18 Smoke!' : 'Frag out!', 'amber');
     if (this.net && this.mpMode) {
       this.net.send({
-        type: 'grenade',
+        type: kind === 'smoke' ? 'smoke' : 'grenade',
         origin: [start.x, start.y, start.z],
         dir: [dir.x, dir.y, dir.z],
       });
     }
   }
 
+  private spawnSupplyPickup(pos: THREE.Vector3, kind: 'ammo' | 'medkit'): void {
+    const mesh = createSupplyPickupMesh(kind);
+    mesh.position.set(pos.x, 0, pos.z);
+    this.scene.add(mesh);
+    this.pickups.push({
+      id: `pk_${Math.random().toString(36).slice(2, 8)}`,
+      kind,
+      position: new THREE.Vector3(pos.x, 0, pos.z),
+      mesh,
+      life: 45,
+    });
+  }
+
   private loop = (now: number): void => {
     if (!this.running) return;
     this.animFrameId = requestAnimationFrame(this.loop);
 
-    const dt = Math.min(0.05, (now - this.lastTime) / 1000);
+    const rawDt = Math.max(0.001, (now - this.lastTime) / 1000);
+    const dt = Math.min(0.05, rawDt);
     this.lastTime = now;
 
-    // In Multiplayer, keep world simulation running even if TacMap or Chat is open so sync never stalls!
+    this.fpsSmoothed = this.fpsSmoothed * 0.9 + (1 / rawDt) * 0.1;
+    this.telemetryTimer -= dt;
+    if (this.telemetryTimer <= 0) {
+      this.telemetryTimer = 0.4;
+      const pingText = this.mpMode
+        ? this.net?.pingMs
+          ? `${this.net.transport.toUpperCase()} ${this.net.pingMs}MS`
+          : `${this.net?.transport.toUpperCase() || 'MP'} LIVE`
+        : 'LOCAL';
+      this.hud.updateTelemetry(this.fpsSmoothed, pingText);
+    }
+
     const shouldSimulate = this.mpMode ? !this.missionEnded : !this.paused && !this.tacMapOpen && !this.missionEnded;
     if (shouldSimulate) {
       this.updateSimulation(dt);
@@ -1161,7 +1285,6 @@ export class GameEngine {
     if (!this.world || !this.effects) return;
     this.missionTime += dt;
 
-    // Cooldowns
     if (this.uavActive) {
       this.uavTimer -= dt;
       if (this.uavTimer <= 0) {
@@ -1176,7 +1299,15 @@ export class GameEngine {
       if (this.orderMarkerTimer <= 0) this.orderMarkerPos = null;
     }
 
-    // Handle Respawn / Co-op Downed countdown
+    // Low-health heartbeat audio
+    if (this.playerAlive && !this.playerDowned && this.playerHp > 0 && this.playerHp < 32) {
+      this.heartbeatTimer -= dt;
+      if (this.heartbeatTimer <= 0) {
+        this.heartbeatTimer = 1.05;
+        this.sound.playHeartbeat();
+      }
+    }
+
     if (this.mpMode && (!this.playerAlive || this.playerDowned)) {
       this.respawnTimer -= dt;
       this.hud.setRespawnState(true, Math.max(0, this.respawnTimer), this.lastKillerCallsign, this.playerDowned);
@@ -1188,6 +1319,7 @@ export class GameEngine {
           this.spawnPlayerAtModePoint();
           this.arsenal = createInitialArsenal();
           this.grenades = 3;
+          this.smokes = 2;
           this.medkits = 1;
         }
         this.hud.setRespawnState(false, 0, '');
@@ -1195,7 +1327,6 @@ export class GameEngine {
       }
     }
 
-    // 1. Player movement & weapons (only if alive and not typing/paused)
     if (this.playerAlive && !this.playerDowned && !this.paused && !this.tacMapOpen && !this.chatOpen) {
       this.updatePlayer(dt);
       this.updateWeapons(dt);
@@ -1203,10 +1334,12 @@ export class GameEngine {
       this.camera.position.set(this.playerPos.x, 0.55, this.playerPos.z);
     }
 
-    // 2. Smoothly interpolate & spot Remote Players
     this.updateRemotePlayers(dt);
+    this.updatePickups(dt);
 
-    // 3. AI Update (Singleplayer OR Co-op Host only!)
+    const smokeCheck = (a: THREE.Vector3, b: THREE.Vector3) => this.effects!.isSegmentBlockedBySmoke(a, b);
+
+    // Campaign / Co-op AI
     const runAi = !this.mpMode || (this.mpMode === 'coop' && this.net?.isHost);
     if (runAi && (this.enemies.length > 0 || this.ghosts.length > 0)) {
       this.ai.update({
@@ -1222,31 +1355,66 @@ export class GameEngine {
         coverNodes: this.world.coverNodes,
         bounds: this.mission.bounds,
         uavActive: this.uavActive,
+        isSmokeBlocked: smokeCheck,
         onShot: (ev) => this.handleAIShot(ev),
+        onEnemyGrenade: (orig, dir) => {
+          this.effects?.throwGrenade(orig, dir, true, 'frag');
+          this.sound.playRadioBeep('alert');
+          this.hud.pushRadio('WARNING', 'Hostile FRAG GRENADE incoming — clear out!', 'red');
+        },
         onRadio: (s, m, t) => this.hud.pushRadio(s, m, t),
       });
     }
 
-    // 4. Effects, grenades, explosions & artillery
+    // Multiplayer PvP Bot Fill AI
+    if ((this.mpMode === 'tdm' || this.mpMode === 'ffa') && this.pvpBots.length > 0 && this.net?.isHost) {
+      this.ai.updatePvpBots({
+        dt,
+        bots: this.pvpBots,
+        mode: this.mpMode,
+        localTeam: this.localTeam,
+        playerPos: this.playerPos,
+        playerAlive: this.playerAlive,
+        playerCrouching: this.crouching,
+        remotePlayers: Array.from(this.remotePlayers.values()),
+        colliders: this.world.colliders,
+        coverNodes: this.world.coverNodes,
+        bounds: this.mission.bounds,
+        uavActive: this.uavActive,
+        isSmokeBlocked: smokeCheck,
+        onBotRespawn: (bot) => {
+          const pool = MP_SPAWNS[this.mission.id] || MP_SPAWNS.op01_contact;
+          const spawns = bot.mpTeam === 'ghost' ? pool.ghost : bot.mpTeam === 'rebel' ? pool.rebel : pool.ffa;
+          const pt = spawns[Math.floor(Math.random() * spawns.length)];
+          bot.position.set(pt[0], pt[1], pt[2]);
+          bot.hp = bot.maxHp;
+          bot.alive = true;
+          bot.mesh.rotation.x = 0;
+          bot.mesh.position.copy(bot.position);
+        },
+        onShot: (ev) => this.handlePvpBotShot(ev),
+      });
+    }
+
     this.effects.update(
       dt,
       this.world.colliders,
       (pos, radius, dmg, massive) => this.handleExplosion(pos, radius, dmg, massive),
-      () => this.sound.playIncomingWhistle()
+      () => this.sound.playIncomingWhistle(),
+      () => this.sound.playSmokeHiss(),
+      (pos) => {
+        if (this.playerPos.distanceTo(pos) < 28) this.sound.playGrenadeBounce();
+      }
     );
 
-    // 5. Ambient animations
     this.updateAmbientWorld(dt);
 
-    // 6. Objectives & Context hints (Singleplayer OR Co-op)
     if (!this.mpMode || this.mpMode === 'coop') {
       this.updateObjectivesAndHints();
     }
 
-    // 7. Network state broadcast (20 Hz player state + 12 Hz Co-op host world snapshot)
     this.updateNetworking(dt);
 
-    // 8. Update HUD
     const w = this.arsenal[this.currentWeaponId];
     const stance = this.playerDowned
       ? 'DOWNED'
@@ -1256,9 +1424,13 @@ export class GameEngine {
       ? 'LEAN L'
       : this.leanState > 0
       ? 'LEAN R'
-      : this.keys.has('ShiftLeft')
+      : this.isPlayerSprinting
       ? 'SPRINT'
       : 'STAND';
+
+    const dangerGrenades = this.effects.grenades
+      .filter((g) => g.kind === 'frag' && g.isEnemy)
+      .map((g) => g.position);
 
     this.hud.updateFrame({
       dt,
@@ -1270,6 +1442,7 @@ export class GameEngine {
       medkits: this.medkits,
       weapon: w,
       grenades: this.grenades,
+      smokes: this.smokes,
       ghosts: this.ghosts,
       selectedGhost: this.selectedGhost,
       enemies: this.enemies,
@@ -1287,7 +1460,92 @@ export class GameEngine {
       mpMode: this.mpMode,
       localTeam: this.localTeam,
       roomState: this.roomState,
+      dangerGrenades,
+      mission: this.mission,
+      smokeClouds: this.effects.getActiveSmokeClouds(),
+      pvpBots: this.pvpBots,
     });
+  }
+
+  private updatePickups(dt: number): void {
+    for (let i = this.pickups.length - 1; i >= 0; i--) {
+      const p = this.pickups[i];
+      p.life -= dt;
+      p.mesh.rotation.y += dt * 2.2;
+      if (p.life <= 0) {
+        this.scene.remove(p.mesh);
+        this.pickups.splice(i, 1);
+        continue;
+      }
+      if (this.playerAlive && !this.playerDowned && this.playerPos.distanceTo(p.position) < 1.85) {
+        this.scene.remove(p.mesh);
+        this.pickups.splice(i, 1);
+        this.sound.playPickup();
+        if (p.kind === 'medkit') {
+          if (this.playerHp < this.playerMaxHp) {
+            this.playerHp = Math.min(this.playerMaxHp, this.playerHp + 45);
+          } else {
+            this.medkits = Math.min(4, this.medkits + 1);
+          }
+          this.hud.pushRadio('SUPPLY', 'Collected Field Medkit (+45 HP).', 'cyan');
+        } else {
+          const primary = this.arsenal[this.loadoutSlots[0]];
+          primary.reserve = Math.min(primary.spec.maxReserve, primary.reserve + primary.spec.magSize);
+          this.grenades = Math.min(5, this.grenades + 1);
+          this.smokes = Math.min(4, this.smokes + 1);
+          this.hud.pushRadio('SUPPLY', 'Collected Ordnance Pack (+Ammo, +1 Frag, +1 Smoke).', 'amber');
+        }
+      }
+    }
+  }
+
+  private handlePvpBotShot(ev: AIShotEvent): void {
+    if (!this.effects) return;
+    this.effects.spawnWorldMuzzleFlash(ev.from, ev.tracerColor);
+    this.effects.spawnTracer(ev.from, ev.to, ev.tracerColor, 0.022);
+    const dist = this.playerPos.distanceTo(ev.from);
+    if (dist < 85) this.sound.playGunshot('scarl', dist);
+
+    const shooterBot = ev.shooter as SoldierEntity & { mpTeam: MultiplayerTeam };
+    if (ev.hitPlayer) {
+      this.lastKillerCallsign = shooterBot.callsign;
+      this.damagePlayer(ev.damage, ev.from);
+    } else if (ev.hitRemotePlayer && this.net) {
+      this.net.send({
+        type: 'hit_player',
+        targetId: ev.hitRemotePlayer.id,
+        damage: ev.damage,
+        headshot: false,
+        weaponId: 'scarl',
+        fromPos: [ev.from.x, ev.from.y, ev.from.z],
+      });
+    } else if (ev.hitEntity) {
+      const targetBot = ev.hitEntity as SoldierEntity & { mpTeam: MultiplayerTeam; respawnTimer: number };
+      targetBot.hp -= ev.damage;
+      targetBot.hitFlashTimer = 0.14;
+      if (targetBot.hp <= 0 && targetBot.alive) {
+        targetBot.alive = false;
+        targetBot.respawnTimer = 4.0;
+        targetBot.mesh.rotation.x = -Math.PI / 2;
+        targetBot.mesh.position.y = 0.18;
+        this.net?.send({
+          type: 'bot_kill_event',
+          killerCallsign: shooterBot.callsign,
+          killerTeam: shooterBot.mpTeam,
+          victimId: targetBot.id,
+          victimCallsign: targetBot.callsign,
+          victimTeam: targetBot.mpTeam,
+          weaponId: 'scarl',
+          headshot: false,
+        });
+      }
+      this.effects.spawnImpact(ev.to, new THREE.Vector3(0, 1, 0), 'blood');
+    } else {
+      if (this.playerAlive && pointToSegmentDistance(this.camera.position, ev.from, ev.to) < 2.2) {
+        this.sound.playBulletWhiz();
+      }
+      this.effects.spawnImpact(ev.to, new THREE.Vector3(0, 1, 0), 'dust');
+    }
   }
 
   private updateRemotePlayers(dt: number): void {
@@ -1329,7 +1587,6 @@ export class GameEngine {
         rp.mesh.scale.setScalar(1);
       }
 
-      // Cross-Com Spotting for PvP opponents (UAV or direct Line-of-Sight)
       const isFriendly = this.mpMode === 'coop' || (this.mpMode === 'tdm' && rp.team === this.localTeam);
       if (isFriendly) {
         rp.spotted = true;
@@ -1339,7 +1596,11 @@ export class GameEngine {
       } else {
         const dist = this.playerPos.distanceTo(rp.position);
         const rpEye = rp.position.clone().add(new THREE.Vector3(0, rp.crouching ? 1.1 : 1.5, 0));
-        if (dist < 68 && hasLineOfSight(eyeFrom, rpEye, this.world.colliders, false)) {
+        if (
+          dist < 68 &&
+          hasLineOfSight(eyeFrom, rpEye, this.world.colliders, false) &&
+          !this.effects?.isSegmentBlockedBySmoke(eyeFrom, rpEye)
+        ) {
           rp.spotted = true;
           rp.spottedTimer = Math.max(rp.spottedTimer, 1.2);
         } else {
@@ -1353,7 +1614,6 @@ export class GameEngine {
   private updateNetworking(dt: number): void {
     if (!this.net || !this.mpMode) return;
 
-    // 20 Hz local player state
     this.netSendTimer -= dt;
     if (this.netSendTimer <= 0) {
       this.netSendTimer = 0.05;
@@ -1373,7 +1633,6 @@ export class GameEngine {
       });
     }
 
-    // 12 Hz Co-op host world snapshot
     if (this.mpMode === 'coop' && this.net.isHost && this.world) {
       this.coopSyncTimer -= dt;
       if (this.coopSyncTimer <= 0) {
@@ -1428,17 +1687,18 @@ export class GameEngine {
     if (this.keys.has('KeyA')) move.sub(right);
 
     this.isPlayerMoving = move.lengthSq() > 0.001;
-    const sprinting = this.keys.has('ShiftLeft') && this.isPlayerMoving && !this.crouching && !this.mouseDownRight;
-    const speed = this.crouching ? 3.5 : sprinting ? 8.2 : this.mouseDownRight ? 3.8 : 5.6;
+    this.isPlayerSprinting =
+      this.keys.has('ShiftLeft') && this.isPlayerMoving && !this.crouching && !this.mouseDownRight && !this.mouseDownLeft;
+    const speed = this.crouching ? 3.5 : this.isPlayerSprinting ? 8.3 : this.mouseDownRight ? 3.8 : 5.6;
 
     if (this.isPlayerMoving) {
       move.normalize().multiplyScalar(speed * dt);
       this.playerPos.add(move);
-      this.bobPhase += dt * (sprinting ? 13 : this.crouching ? 6.5 : 9.5);
+      this.bobPhase += dt * (this.isPlayerSprinting ? 13.5 : this.crouching ? 6.5 : 9.5);
       this.stepTimer -= dt;
       if (this.stepTimer <= 0 && this.playerPos.y <= 0.05) {
-        this.stepTimer = sprinting ? 0.34 : this.crouching ? 0.56 : 0.44;
-        this.sound.playFootstep(sprinting);
+        this.stepTimer = this.isPlayerSprinting ? 0.33 : this.crouching ? 0.56 : 0.44;
+        this.sound.playFootstep(this.isPlayerSprinting);
       }
     }
 
@@ -1521,7 +1781,10 @@ export class GameEngine {
 
     const wantAds = this.mouseDownRight && !w.reloading;
     this.adsAlpha += ((wantAds ? 1 : 0) - this.adsAlpha) * Math.min(1, dt * 13);
-    const targetFov = THREE.MathUtils.lerp(72, w.spec.adsFov, this.adsAlpha);
+    this.sprintAlpha += ((this.isPlayerSprinting && !wantAds ? 1 : 0) - this.sprintAlpha) * Math.min(1, dt * 10);
+
+    const baseFov = this.settings.fov + (this.isPlayerSprinting ? 4 : 0);
+    const targetFov = THREE.MathUtils.lerp(baseFov, w.spec.adsFov, this.adsAlpha);
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = targetFov;
       this.camera.updateProjectionMatrix();
@@ -1538,19 +1801,33 @@ export class GameEngine {
       this.hud.setScopeOverlay(false);
     }
 
+    // Recoil, bolt blowback, sway & sprint low-ready pose
     this.recoilKickZ *= Math.pow(0.001, dt);
     this.recoilKickPitch *= Math.pow(0.004, dt);
-    const pos = vm.hipPos.clone().lerp(vm.adsPos, this.adsAlpha);
+    this.boltKick *= Math.pow(0.0001, dt);
+    this.swayX *= Math.pow(0.001, dt);
+    this.swayY *= Math.pow(0.001, dt);
+
+    vm.slideOrBolt.position.z = this.boltKick;
+
+    const pos = vm.hipPos.clone().lerp(vm.sprintPos, this.sprintAlpha).lerp(vm.adsPos, this.adsAlpha);
+    pos.x += this.swayX * (1 - this.adsAlpha * 0.8);
+    pos.y += this.swayY * (1 - this.adsAlpha * 0.8);
     pos.z += this.recoilKickZ;
     if (w.reloading) {
       pos.y -= Math.sin((w.reloadProgress / w.spec.reloadTime) * Math.PI) * 0.16;
     }
     if (this.isPlayerMoving && !wantAds) {
-      pos.x += Math.cos(this.bobPhase * 0.5) * 0.008;
-      pos.y += Math.abs(Math.sin(this.bobPhase * 0.5)) * 0.008;
+      const amp = this.isPlayerSprinting ? 0.015 : 0.008;
+      pos.x += Math.cos(this.bobPhase * 0.5) * amp;
+      pos.y += Math.abs(Math.sin(this.bobPhase * 0.5)) * amp;
     }
     vm.root.position.copy(pos);
-    vm.root.rotation.x = this.recoilKickZ * 1.4 - (w.reloading ? 0.35 : 0);
+    vm.root.rotation.set(
+      this.recoilKickZ * 1.4 - (w.reloading ? 0.35 : 0) + vm.sprintRot.x * this.sprintAlpha,
+      vm.sprintRot.y * this.sprintAlpha,
+      vm.sprintRot.z * this.sprintAlpha
+    );
 
     if (this.muzzleFlashTimer > 0) {
       this.muzzleFlashTimer -= dt;
@@ -1575,10 +1852,20 @@ export class GameEngine {
 
     this.sound.playGunshot(w.spec.id, 0);
     this.muzzleFlashTimer = 0.045;
+    this.boltKick = 0.055;
     this.recoilKickZ = Math.min(0.09, this.recoilKickZ + (w.spec.id === 'barrett' ? 0.08 : 0.025));
     this.recoilKickPitch = Math.min(0.12, this.recoilKickPitch + w.spec.recoilPitch);
     this.playerYaw += (Math.random() - 0.5) * w.spec.recoilYaw;
     if (w.spec.id === 'barrett') this.screenShake = Math.max(this.screenShake, 0.55);
+
+    // Eject spinning brass casing (Crye MR-C is authentic caseless ammo!)
+    if (w.spec.id !== 'mrc') {
+      const ejectWorld = new THREE.Vector3();
+      vm.ejectPoint.getWorldPosition(ejectWorld);
+      const rightDir = new THREE.Vector3(1, 0, 0).applyQuaternion(this.camera.quaternion);
+      const upDir = new THREE.Vector3(0, 1, 0).applyQuaternion(this.camera.quaternion);
+      this.effects.spawnShellCasing(ejectWorld, rightDir, upDir);
+    }
 
     this.ai.alertEnemiesNear(this.playerPos, w.spec.suppressed ? 16 : 52, this.enemies);
 
@@ -1593,12 +1880,11 @@ export class GameEngine {
 
     const origin = this.camera.position.clone();
     const worldHit = raycastColliders(origin, dir, w.spec.range, this.world.colliders);
-    let maxDist = worldHit ? worldHit.dist : w.spec.range;
+    let bestDist = worldHit ? worldHit.dist : w.spec.range;
 
-    // 1. Check Remote PvP Players (TDM / FFA)
+    // 1. Check Remote PvP Players
     let hitRemote: RemotePlayerEntity | null = null;
     let remoteHeadshot = false;
-    let bestDist = maxDist;
 
     if (this.mpMode === 'tdm' || this.mpMode === 'ffa') {
       for (const rp of this.remotePlayers.values()) {
@@ -1621,7 +1907,31 @@ export class GameEngine {
       }
     }
 
-    // 2. Check AI Enemies (SP / Co-op)
+    // 2. Check PvP Bots
+    let hitBot: (SoldierEntity & { mpTeam: MultiplayerTeam; respawnTimer: number }) | null = null;
+    let botHeadshot = false;
+    for (const bot of this.pvpBots) {
+      if (!bot.alive) continue;
+      if (this.mpMode === 'tdm' && bot.mpTeam === this.localTeam) continue;
+      const headCenter = bot.position.clone().add(new THREE.Vector3(0, bot.crouching ? 1.24 : 1.56, 0));
+      const tHead = this.raySphereIntersect(origin, dir, headCenter, 0.27);
+      if (tHead !== null && tHead < bestDist) {
+        bestDist = tHead;
+        hitBot = bot;
+        hitRemote = null;
+        botHeadshot = true;
+      }
+      const bodyCenter = bot.position.clone().add(new THREE.Vector3(0, bot.crouching ? 0.68 : 0.96, 0));
+      const tBody = this.raySphereIntersect(origin, dir, bodyCenter, 0.48);
+      if (tBody !== null && tBody < bestDist) {
+        bestDist = tBody;
+        hitBot = bot;
+        hitRemote = null;
+        botHeadshot = false;
+      }
+    }
+
+    // 3. Check AI Enemies (SP / Co-op)
     let bestEnemy: SoldierEntity | null = null;
     let bestHeadshot = false;
 
@@ -1633,6 +1943,7 @@ export class GameEngine {
         bestDist = tHead;
         bestEnemy = e;
         hitRemote = null;
+        hitBot = null;
         bestHeadshot = true;
       }
       const bodyCenter = e.position.clone().add(new THREE.Vector3(0, e.crouching ? 0.68 : 0.96, 0));
@@ -1641,11 +1952,12 @@ export class GameEngine {
         bestDist = tBody;
         bestEnemy = e;
         hitRemote = null;
+        hitBot = null;
         bestHeadshot = false;
       }
     }
 
-    // 3. Check Destructibles
+    // 4. Check Destructibles
     let hitDest: DestructibleProp | null = null;
     if (worldHit && worldHit.collider.destructibleId) {
       const prop = this.world.destructibles.find((d) => d.id === worldHit.collider.destructibleId && !d.destroyed);
@@ -1654,6 +1966,7 @@ export class GameEngine {
         bestDist = worldHit.dist;
         bestEnemy = null;
         hitRemote = null;
+        hitBot = null;
       }
     }
     for (const prop of this.world.destructibles) {
@@ -1664,6 +1977,7 @@ export class GameEngine {
         hitDest = prop;
         bestEnemy = null;
         hitRemote = null;
+        hitBot = null;
       }
     }
 
@@ -1686,6 +2000,34 @@ export class GameEngine {
         weaponId: w.spec.id,
         fromPos: [this.playerPos.x, this.playerPos.y, this.playerPos.z],
       });
+    } else if (hitBot) {
+      this.shotsHit++;
+      const dmg = w.spec.damage * (botHeadshot ? w.spec.headshotMult : 1.0);
+      hitBot.hp -= dmg;
+      hitBot.hitFlashTimer = 0.14;
+      this.hud.flashHitmarker(botHeadshot);
+      this.sound.playHitMarker(botHeadshot);
+      this.effects.spawnImpact(impactPoint, dir.clone().negate(), 'blood');
+      if (hitBot.hp <= 0 && hitBot.alive) {
+        hitBot.alive = false;
+        hitBot.respawnTimer = 4.0;
+        hitBot.mesh.rotation.x = -Math.PI / 2;
+        hitBot.mesh.position.y = 0.18;
+        this.kills++;
+        if (botHeadshot) this.headshots++;
+        const me = this.roomState?.players.find((p) => p.id === this.net?.selfId);
+        this.net?.send({
+          type: 'bot_kill_event',
+          killerPlayerId: this.net.selfId,
+          killerCallsign: me?.callsign || 'MITCHELL',
+          killerTeam: this.localTeam,
+          victimId: hitBot.id,
+          victimCallsign: hitBot.callsign,
+          victimTeam: hitBot.mpTeam,
+          weaponId: w.spec.id,
+          headshot: botHeadshot,
+        });
+      }
     } else if (bestEnemy) {
       this.shotsHit++;
       const dmg = w.spec.damage * (bestHeadshot ? w.spec.headshotMult : 1.0);
@@ -1733,7 +2075,6 @@ export class GameEngine {
 
     this.effects.spawnTracer(muzzleWorld, impactPoint, w.spec.tracerColor, w.spec.id === 'barrett' ? 0.036 : 0.02);
 
-    // Broadcast shot tracer & sound to multiplayer room!
     if (this.net && this.mpMode) {
       this.net.send({
         type: 'shot',
@@ -1787,6 +2128,10 @@ export class GameEngine {
         if (!fromPlayer) {
           this.hud.pushRadio('GHOST TEAM', 'Tango down!', 'cyan');
         }
+        // Drop tactical supply pickups on heavy/elite or 35% of standard hostiles!
+        if (s.role === 'heavy' || s.role === 'elite' || Math.random() < 0.35) {
+          this.spawnSupplyPickup(s.position, Math.random() < 0.45 ? 'medkit' : 'ammo');
+        }
       }
     }
   }
@@ -1801,15 +2146,15 @@ export class GameEngine {
         if (idx !== -1) this.world.colliders.splice(idx, 1);
       }
 
-      if (
-        causeExplosion &&
-        (prop.kind === 'barrel' ||
-          prop.kind === 'technical' ||
-          prop.kind === 'generator' ||
-          prop.kind === 'cache' ||
-          prop.kind === 'mortar' ||
-          prop.kind === 'radar')
-      ) {
+      const isExplosive =
+        prop.kind === 'barrel' ||
+        prop.kind === 'technical' ||
+        prop.kind === 'generator' ||
+        prop.kind === 'cache' ||
+        prop.kind === 'mortar' ||
+        prop.kind === 'radar';
+
+      if (causeExplosion && isExplosive) {
         const radius = prop.kind === 'technical' ? 11 : prop.kind === 'barrel' ? 8.5 : 7.5;
         const expDmg = prop.kind === 'barrel' ? 180 : 140;
         this.effects.spawnExplosion(prop.position, radius);
@@ -1820,7 +2165,11 @@ export class GameEngine {
 
       if (prop.kind === 'barrel' || prop.kind === 'crate') {
         prop.mesh.visible = false;
+        if (prop.kind === 'crate' && Math.random() < 0.6) {
+          this.spawnSupplyPickup(prop.position, Math.random() < 0.5 ? 'ammo' : 'medkit');
+        }
       } else {
+        this.effects.spawnBurningWreck(prop.position);
         prop.mesh.scale.set(1, 0.32, 1);
         prop.mesh.traverse((obj) => {
           if (obj.name === 'objective_beacon') obj.visible = false;
@@ -1841,7 +2190,6 @@ export class GameEngine {
 
     this.ai.alertEnemiesNear(center, 70, this.enemies);
 
-    // Damage AI enemies (SP or Co-op Host)
     if (!this.mpMode || (this.mpMode === 'coop' && this.net?.isHost)) {
       for (const e of this.enemies) {
         if (!e.alive) continue;
@@ -1853,7 +2201,6 @@ export class GameEngine {
       }
     }
 
-    // Damage hostile PvP Remote Players
     if ((this.mpMode === 'tdm' || this.mpMode === 'ffa') && this.net) {
       for (const rp of this.remotePlayers.values()) {
         if (!rp.alive) continue;
@@ -1869,6 +2216,32 @@ export class GameEngine {
             weaponId: 'scarl',
             fromPos: [center.x, center.y, center.z],
           });
+        }
+      }
+      for (const bot of this.pvpBots) {
+        if (!bot.alive) continue;
+        if (this.mpMode === 'tdm' && bot.mpTeam === this.localTeam) continue;
+        const d = bot.position.distanceTo(center);
+        if (d < radius) {
+          bot.hp -= damage * (1 - d / radius);
+          if (bot.hp <= 0) {
+            bot.alive = false;
+            bot.respawnTimer = 4.0;
+            bot.mesh.rotation.x = -Math.PI / 2;
+            bot.mesh.position.y = 0.18;
+            const me = this.roomState?.players.find((p) => p.id === this.net?.selfId);
+            this.net.send({
+              type: 'bot_kill_event',
+              killerPlayerId: this.net.selfId,
+              killerCallsign: me?.callsign || 'MITCHELL',
+              killerTeam: this.localTeam,
+              victimId: bot.id,
+              victimCallsign: bot.callsign,
+              victimTeam: bot.mpTeam,
+              weaponId: 'scarl',
+              headshot: false,
+            });
+          }
         }
       }
     }
@@ -1891,6 +2264,7 @@ export class GameEngine {
 
   private handleAIShot(ev: AIShotEvent): void {
     if (!this.effects) return;
+    this.effects.spawnWorldMuzzleFlash(ev.from, ev.tracerColor);
     this.effects.spawnTracer(ev.from, ev.to, ev.tracerColor, 0.022);
     const dist = this.playerPos.distanceTo(ev.from);
     if (dist < 85) {
@@ -1903,6 +2277,9 @@ export class GameEngine {
       this.damageSoldier(ev.hitEntity, ev.damage, false, false);
       this.effects.spawnImpact(ev.to, new THREE.Vector3(0, 1, 0), 'blood');
     } else {
+      if (this.playerAlive && ev.shooter.team === 'enemy' && pointToSegmentDistance(this.camera.position, ev.from, ev.to) < 2.2) {
+        this.sound.playBulletWhiz();
+      }
       this.effects.spawnImpact(ev.to, new THREE.Vector3(0, 1, 0), 'dust');
     }
   }
@@ -1936,8 +2313,7 @@ export class GameEngine {
       if (this.mpMode === 'tdm' || this.mpMode === 'ffa') {
         this.playerAlive = false;
         this.respawnTimer = 3.5;
-        this.lastKillerCallsign = 'EXPLOSION';
-        this.hud.setRespawnState(true, this.respawnTimer, 'EXPLOSION', false);
+        this.hud.setRespawnState(true, this.respawnTimer, this.lastKillerCallsign || 'HOSTILE', false);
         return;
       }
       this.playerAlive = false;
@@ -1963,12 +2339,19 @@ export class GameEngine {
       if (rotor) rotor.rotation.y += dt * 32;
     }
 
-    const heliAng = this.missionTime * 0.14;
-    this.world.helicopter.position.set(
-      Math.cos(heliAng) * 58,
-      36 + Math.sin(heliAng * 2) * 1.5,
-      Math.sin(heliAng) * 58
+    // Black Hawk swoops down toward extraction LZ once final extract objective is active!
+    const activeExtract = this.objectives.find((o) => o.active && !o.completed && o.def.kind === 'extract');
+    const heliAng = this.missionTime * (activeExtract ? 0.34 : 0.14);
+    const orbitR = activeExtract ? 16 : 58;
+    const targetY = activeExtract ? 16 + Math.sin(heliAng * 2) * 1.1 : 36 + Math.sin(heliAng * 2) * 1.5;
+    const centerX = activeExtract ? activeExtract.def.position[0] : 0;
+    const centerZ = activeExtract ? activeExtract.def.position[2] : 0;
+    const desiredHeliPos = new THREE.Vector3(
+      centerX + Math.cos(heliAng) * orbitR,
+      targetY,
+      centerZ + Math.sin(heliAng) * orbitR
     );
+    this.world.helicopter.position.lerp(desiredHeliPos, Math.min(1, dt * 1.8));
     this.world.helicopter.rotation.y = -heliAng;
     const hRotor = this.world.helicopter.getObjectByName('heli_rotor');
     if (hRotor) hRotor.rotation.y += dt * 26;
@@ -2008,9 +2391,10 @@ export class GameEngine {
             if (destroyedCount >= total) {
               obj.completed = true;
               this.grenades = Math.min(5, this.grenades + 1);
+              this.smokes = Math.min(4, this.smokes + 1);
               this.arsenal[this.currentWeaponId].reserve += this.arsenal[this.currentWeaponId].spec.magSize;
               this.sound.playRadioBeep('objective');
-              this.hud.pushRadio('OVERLORD', `Objective complete: ${obj.def.title}! Resupply +1 Frag.`, 'amber');
+              this.hud.pushRadio('OVERLORD', `Objective complete: ${obj.def.title}! Resupply +1 Frag & Smoke.`, 'amber');
             }
           } else if (obj.def.kind === 'extract') {
             const target = new THREE.Vector3(...obj.def.position);
@@ -2039,7 +2423,6 @@ export class GameEngine {
       }
     }
 
-    // Context hints
     let hint: string | null = null;
     const downedRemote = Array.from(this.remotePlayers.values()).find(
       (rp) => rp.downed && rp.position.distanceTo(this.playerPos) < 5.5
@@ -2128,7 +2511,6 @@ export class GameEngine {
       return;
     }
 
-    // Remote human teammate helmet cam!
     const rp = this.remotePlayers.get(this.ccFeedMode);
     if (rp && rp.alive) {
       const forward = new THREE.Vector3(Math.sin(rp.yaw), 0, Math.cos(rp.yaw));
@@ -2141,7 +2523,6 @@ export class GameEngine {
       return;
     }
 
-    // AI Ghost helmet cam
     const ghostMap: Record<string, string> = {
       allen: 'ghost_allen',
       brown: 'ghost_brown',

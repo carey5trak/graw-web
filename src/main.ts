@@ -1,12 +1,28 @@
 import './style.css';
-import { GameEngine } from './game/engine';
+import { DEFAULT_SETTINGS, GameEngine } from './game/engine';
 import { MISSIONS } from './game/levels';
 import { MultiplayerClient, NetworkTransport } from './game/net';
-import { Difficulty, MissionStats, MultiplayerMode, RoomState, RoomSummary, WeaponId } from './game/types';
+import {
+  Difficulty,
+  GameSettings,
+  MissionStats,
+  MultiplayerMode,
+  PrimaryRifleId,
+  RoomState,
+  RoomSummary,
+} from './game/types';
 
 const STORAGE_KEY = 'graw_web_completed_v1';
+const CAREER_KEY = 'graw_web_career_v1';
+const SETTINGS_KEY = 'graw_web_settings_v1';
 const CALLSIGN_KEY = 'graw_web_callsign_v1';
 const SERVER_URL_KEY = 'graw_web_server_url_v1';
+
+interface CareerStats {
+  totalKills: number;
+  totalHeadshots: number;
+  opsCleared: number;
+}
 
 function loadCompleted(): Record<string, { kills: number; bestTime: number }> {
   try {
@@ -16,16 +32,65 @@ function loadCompleted(): Record<string, { kills: number; bestTime: number }> {
   }
 }
 
-function saveCompleted(stats: MissionStats): void {
-  if (!stats.victory) return;
-  const data = loadCompleted();
-  const prev = data[stats.missionId];
-  data[stats.missionId] = {
-    kills: Math.max(prev?.kills ?? 0, stats.kills),
-    bestTime: prev ? Math.min(prev.bestTime, Math.round(stats.timeSeconds)) : Math.round(stats.timeSeconds),
-  };
+function loadCareer(): CareerStats {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    return {
+      totalKills: 0,
+      totalHeadshots: 0,
+      opsCleared: 0,
+      ...JSON.parse(localStorage.getItem(CAREER_KEY) || '{}'),
+    };
+  } catch {
+    return { totalKills: 0, totalHeadshots: 0, opsCleared: 0 };
+  }
+}
+
+function saveCareerProgress(stats: MissionStats): void {
+  const career = loadCareer();
+  career.totalKills += stats.kills;
+  career.totalHeadshots += stats.headshots;
+  if (stats.victory) {
+    const data = loadCompleted();
+    const prev = data[stats.missionId];
+    data[stats.missionId] = {
+      kills: Math.max(prev?.kills ?? 0, stats.kills),
+      bestTime: prev ? Math.min(prev.bestTime, Math.round(stats.timeSeconds)) : Math.round(stats.timeSeconds),
+    };
+    career.opsCleared = Object.keys(data).length;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    localStorage.setItem(CAREER_KEY, JSON.stringify(career));
+  } catch {
+    // ignore
+  }
+}
+
+function getRankLabel(kills: number, opsCleared: number): string {
+  const score = kills + opsCleared * 20;
+  if (score >= 160) return 'GHOST LEAD';
+  if (score >= 100) return 'CAPTAIN';
+  if (score >= 60) return 'LIEUTENANT';
+  if (score >= 30) return 'SERGEANT';
+  if (score >= 12) return 'CORPORAL';
+  return 'OPERATOR';
+}
+
+function loadSettings(): GameSettings {
+  try {
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function saveSettings(s: GameSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
   } catch {
     // ignore
   }
@@ -36,13 +101,18 @@ function bootstrap(): void {
   const engine = new GameEngine(container);
   const net = new MultiplayerClient();
 
+  let settings = loadSettings();
+  engine.applySettings(settings);
+
   const mainMenu = document.getElementById('main-menu')!;
   const pauseOverlay = document.getElementById('pause-overlay')!;
   const debriefOverlay = document.getElementById('debrief-overlay')!;
+  const settingsOverlay = document.getElementById('settings-overlay')!;
   const missionListEl = document.getElementById('mission-list')!;
   const briefingCardEl = document.getElementById('briefing-card')!;
   const primaryPickerEl = document.getElementById('primary-picker')!;
   const difficultyPickerEl = document.getElementById('difficulty-picker')!;
+  const careerBadgeEl = document.getElementById('career-rank-badge')!;
 
   // Multiplayer DOM refs
   const tabSp = document.getElementById('tab-singleplayer')!;
@@ -60,6 +130,7 @@ function bootstrap(): void {
   const mpCreateMapSelect = document.getElementById('mp-create-map-select') as HTMLSelectElement;
   const mpPrimaryPicker = document.getElementById('mp-primary-picker')!;
   const mpScorePicker = document.getElementById('mp-score-picker')!;
+  const mpBotPicker = document.getElementById('mp-bot-picker')!;
   const btnTransportP2p = document.getElementById('btn-transport-p2p')!;
   const btnTransportWs = document.getElementById('btn-transport-ws')!;
   const mpServerUrlRow = document.getElementById('mp-server-url-row')!;
@@ -79,6 +150,7 @@ function bootstrap(): void {
   const lobbyModePicker = document.getElementById('lobby-mode-picker')!;
   const lobbyMapSelect = document.getElementById('lobby-map-select') as HTMLSelectElement;
   const lobbyScorePicker = document.getElementById('lobby-score-picker')!;
+  const lobbyBotPicker = document.getElementById('lobby-bot-picker')!;
   const lobbyWeaponPicker = document.getElementById('lobby-weapon-picker')!;
   const btnLobbySwitchTeam = document.getElementById('btn-lobby-switch-team') as HTMLButtonElement;
   const btnLobbyStart = document.getElementById('btn-lobby-start') as HTMLButtonElement;
@@ -87,17 +159,75 @@ function bootstrap(): void {
   const ingameChatBox = document.getElementById('ingame-chat-box')!;
   const ingameChatInput = document.getElementById('ingame-chat-input') as HTMLInputElement;
 
+  // Settings DOM refs
+  const setSens = document.getElementById('set-sens') as HTMLInputElement;
+  const setSensVal = document.getElementById('set-sens-val')!;
+  const setFov = document.getElementById('set-fov') as HTMLInputElement;
+  const setFovVal = document.getElementById('set-fov-val')!;
+  const setVol = document.getElementById('set-vol') as HTMLInputElement;
+  const setVolVal = document.getElementById('set-vol-val')!;
+  const setMuted = document.getElementById('set-muted') as HTMLInputElement;
+  const setInvertY = document.getElementById('set-invert-y') as HTMLInputElement;
+  const setHighQuality = document.getElementById('set-high-quality') as HTMLInputElement;
+  const setMiniRadar = document.getElementById('set-mini-radar') as HTMLInputElement;
+
   let activeMenuTab: 'sp' | 'mp' = 'sp';
   let selectedMissionIdx = 0;
-  let selectedWeapon: WeaponId = 'scarl';
+  let selectedPrimary: PrimaryRifleId = 'scarl';
   let selectedDifficulty: Difficulty = 'normal';
 
   let mpCreateMode: MultiplayerMode = 'tdm';
   let mpCreateMissionId = MISSIONS[0].id;
   let mpCreateScoreLimit = 15;
+  let mpCreateBotCount = 4;
   let openRooms: RoomSummary[] = [];
 
-  // Persist callsign across reloads
+  // Settings Modal Wiring
+  const syncSettingsUI = () => {
+    setSens.value = String(settings.sensitivity);
+    setSensVal.textContent = `${settings.sensitivity.toFixed(1)}x`;
+    setFov.value = String(settings.fov);
+    setFovVal.textContent = `${settings.fov}°`;
+    setVol.value = String(Math.round(settings.volume * 100));
+    setVolVal.textContent = `${Math.round(settings.volume * 100)}%`;
+    setMuted.checked = settings.muted;
+    setInvertY.checked = settings.invertY;
+    setHighQuality.checked = settings.highQuality;
+    setMiniRadar.checked = settings.showMiniRadar;
+  };
+
+  const applyAndSaveSettings = () => {
+    settings = {
+      sensitivity: Number(setSens.value),
+      fov: Number(setFov.value),
+      volume: Number(setVol.value) / 100,
+      muted: setMuted.checked,
+      invertY: setInvertY.checked,
+      highQuality: setHighQuality.checked,
+      showMiniRadar: setMiniRadar.checked,
+    };
+    syncSettingsUI();
+    saveSettings(settings);
+    engine.applySettings(settings);
+  };
+
+  [setSens, setFov, setVol, setMuted, setInvertY, setHighQuality, setMiniRadar].forEach((el) => {
+    el.addEventListener('input', applyAndSaveSettings);
+    el.addEventListener('change', applyAndSaveSettings);
+  });
+
+  const openSettings = () => {
+    syncSettingsUI();
+    settingsOverlay.classList.remove('hidden');
+  };
+  document.getElementById('btn-open-settings-menu')!.onclick = openSettings;
+  document.getElementById('btn-open-settings-pause')!.onclick = openSettings;
+  document.getElementById('btn-close-settings')!.onclick = () => {
+    applyAndSaveSettings();
+    settingsOverlay.classList.add('hidden');
+  };
+
+  // Persist callsign
   const savedCallsign = localStorage.getItem(CALLSIGN_KEY);
   if (savedCallsign) mpCallsignInput.value = savedCallsign;
   mpCallsignInput.addEventListener('change', () => {
@@ -108,7 +238,9 @@ function bootstrap(): void {
   });
 
   // Populate map selects
-  const mapOptsHtml = MISSIONS.map((m) => `<option value="${m.id}">${m.code}: ${m.title} (${m.timeOfDay.toUpperCase()})</option>`).join('');
+  const mapOptsHtml = MISSIONS.map(
+    (m) => `<option value="${m.id}">${m.code}: ${m.title} (${m.timeOfDay.toUpperCase()})</option>`
+  ).join('');
   mpCreateMapSelect.innerHTML = mapOptsHtml;
   lobbyMapSelect.innerHTML = mapOptsHtml;
   mpCreateMapSelect.onchange = () => {
@@ -118,10 +250,10 @@ function bootstrap(): void {
     if (net.isHost) net.updateRoom({ missionId: lobbyMapSelect.value });
   };
 
-  const WEAPONS_LIST: { id: WeaponId; label: string }[] = [
+  const PRIMARY_RIFLES: { id: PrimaryRifleId; label: string }[] = [
     { id: 'scarl', label: 'FN SCAR-L' },
-    { id: 'mp5sd', label: 'HK MP5SD' },
-    { id: 'barrett', label: 'BARRETT .50' },
+    { id: 'mrc', label: 'CRYE MR-C' },
+    { id: 'm249', label: 'M249 SAW' },
   ];
 
   const MP_MODES: { id: MultiplayerMode; label: string }[] = [
@@ -131,6 +263,7 @@ function bootstrap(): void {
   ];
 
   const SCORE_LIMITS = [15, 25, 40];
+  const BOT_OPTIONS = [0, 4, 6];
 
   const showMpError = (msg: string | null) => {
     if (!msg) {
@@ -187,7 +320,15 @@ function bootstrap(): void {
   tabSp.onclick = () => setMenuTab('sp');
   tabMp.onclick = () => setMenuTab('mp');
 
+  const renderCareerBadge = () => {
+    const career = loadCareer();
+    const completedCount = Object.keys(loadCompleted()).length;
+    const rank = getRankLabel(career.totalKills, completedCount);
+    careerBadgeEl.textContent = `RANK: ${rank} · ${career.totalKills} KILLS · ${completedCount}/${MISSIONS.length} OPS`;
+  };
+
   const renderSpMenu = () => {
+    renderCareerBadge();
     const completed = loadCompleted();
 
     missionListEl.innerHTML = MISSIONS.map((m, idx) => {
@@ -217,12 +358,12 @@ function bootstrap(): void {
       <div class="briefing-tip">CROSS-COM INTEL: ${m.tacticalTip}</div>
     `;
 
-    primaryPickerEl.innerHTML = WEAPONS_LIST.map(
-      (w) => `<button class="pick-pill ${selectedWeapon === w.id ? 'active' : ''}" data-wid="${w.id}">${w.label}</button>`
+    primaryPickerEl.innerHTML = PRIMARY_RIFLES.map(
+      (w) => `<button class="pick-pill ${selectedPrimary === w.id ? 'active' : ''}" data-wid="${w.id}">${w.label}</button>`
     ).join('');
     primaryPickerEl.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
       btn.onclick = () => {
-        selectedWeapon = btn.dataset.wid as WeaponId;
+        selectedPrimary = btn.dataset.wid as PrimaryRifleId;
         renderSpMenu();
       };
     });
@@ -251,7 +392,6 @@ function bootstrap(): void {
     mpLobbyView.classList.toggle('hidden', !room);
 
     if (!room) {
-      // Render Create Form pickers
       mpCreateModePicker.innerHTML = MP_MODES.map(
         (m) => `<button class="pick-pill ${mpCreateMode === m.id ? 'active' : ''}" data-mpmode="${m.id}">${m.label}</button>`
       ).join('');
@@ -262,12 +402,12 @@ function bootstrap(): void {
         };
       });
 
-      mpPrimaryPicker.innerHTML = WEAPONS_LIST.map(
-        (w) => `<button class="pick-pill ${selectedWeapon === w.id ? 'active' : ''}" data-wid="${w.id}">${w.label}</button>`
+      mpPrimaryPicker.innerHTML = PRIMARY_RIFLES.map(
+        (w) => `<button class="pick-pill ${selectedPrimary === w.id ? 'active' : ''}" data-wid="${w.id}">${w.label}</button>`
       ).join('');
       mpPrimaryPicker.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
         btn.onclick = () => {
-          selectedWeapon = btn.dataset.wid as WeaponId;
+          selectedPrimary = btn.dataset.wid as PrimaryRifleId;
           renderMpMenu();
         };
       });
@@ -282,7 +422,16 @@ function bootstrap(): void {
         };
       });
 
-      // Render Open Rooms List
+      mpBotPicker.innerHTML = BOT_OPTIONS.map(
+        (b) => `<button class="pick-pill ${mpCreateBotCount === b ? 'active' : ''}" data-bots="${b}">${b === 0 ? 'NO BOTS' : `${b} BOTS`}</button>`
+      ).join('');
+      mpBotPicker.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
+        btn.onclick = () => {
+          mpCreateBotCount = Number(btn.dataset.bots);
+          renderMpMenu();
+        };
+      });
+
       if (net.transport === 'p2p') {
         mpRoomListEl.innerHTML = `<div class="mp-room-empty">
           <b>DIRECT INTERNET P2P READY</b><br/><br/>
@@ -300,7 +449,7 @@ function bootstrap(): void {
               <div>
                 <div style="font-weight:700;color:#fff">${r.name} <span style="color:var(--cc-amber);font-family:var(--font-mono)">[${r.code}]</span></div>
                 <div style="font-size:11px;font-family:var(--font-mono);color:#9cc4d6">
-                  ${r.mode.toUpperCase()} · ${mapName} · ${r.playerCount}/${r.maxPlayers} OPS · ${r.status === 'playing' ? 'IN PROGRESS' : 'IN LOBBY'}
+                  ${r.mode.toUpperCase()} · ${mapName} · ${r.playerCount}/${r.maxPlayers} OPS · ${r.botCount ? `${r.botCount} BOTS · ` : ''}${r.status === 'playing' ? 'IN PROGRESS' : 'IN LOBBY'}
                 </div>
               </div>
               <button class="btn-secondary" data-join-room="${r.code}">JOIN</button>
@@ -327,7 +476,14 @@ function bootstrap(): void {
       .map((p) => {
         const isHost = p.id === room.hostId;
         const isMe = p.id === net.selfId;
-        const teamLabel = room.mode === 'coop' ? 'GHOST SQUAD' : room.mode === 'ffa' ? 'FREE-FOR-ALL' : p.team === 'ghost' ? 'GHOST TEAM' : 'AGUILA REBELS';
+        const teamLabel =
+          room.mode === 'coop'
+            ? 'GHOST SQUAD'
+            : room.mode === 'ffa'
+            ? 'FREE-FOR-ALL'
+            : p.team === 'ghost'
+            ? 'GHOST TEAM'
+            : 'AGUILA REBELS';
         return `<div class="lobby-player-row ${p.team === 'rebel' ? 'rebel' : ''}">
           <span>${isHost ? '★ ' : ''}${p.callsign}${isMe ? ' (YOU)' : ''}</span>
           <span>${teamLabel}</span>
@@ -357,12 +513,22 @@ function bootstrap(): void {
       });
     }
 
-    lobbyWeaponPicker.innerHTML = WEAPONS_LIST.map(
-      (w) => `<button class="pick-pill ${selectedWeapon === w.id ? 'active' : ''}" data-wid="${w.id}">${w.label}</button>`
+    lobbyBotPicker.innerHTML = BOT_OPTIONS.map(
+      (b) =>
+        `<button class="pick-pill ${(room.botCount ?? 0) === b ? 'active' : ''}" data-lbots="${b}" ${net.isHost ? '' : 'disabled'}>${b === 0 ? 'NO BOTS' : `${b} BOTS`}</button>`
+    ).join('');
+    if (net.isHost) {
+      lobbyBotPicker.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
+        btn.onclick = () => net.updateRoom({ botCount: Number(btn.dataset.lbots) });
+      });
+    }
+
+    lobbyWeaponPicker.innerHTML = PRIMARY_RIFLES.map(
+      (w) => `<button class="pick-pill ${selectedPrimary === w.id ? 'active' : ''}" data-wid="${w.id}">${w.label}</button>`
     ).join('');
     lobbyWeaponPicker.querySelectorAll<HTMLButtonElement>('button').forEach((btn) => {
       btn.onclick = () => {
-        selectedWeapon = btn.dataset.wid as WeaponId;
+        selectedPrimary = btn.dataset.wid as PrimaryRifleId;
         renderMpMenu();
       };
     });
@@ -381,7 +547,6 @@ function bootstrap(): void {
     lobbyChatLog.scrollTop = lobbyChatLog.scrollHeight;
   };
 
-  // Multiplayer Network Callbacks
   net.callbacks = {
     onConnectionChange: (connected, pingMs, statusText) => {
       mpConnPill.classList.toggle('offline', !connected);
@@ -419,7 +584,8 @@ function bootstrap(): void {
       mainMenu.classList.add('hidden');
       pauseOverlay.classList.add('hidden');
       debriefOverlay.classList.add('hidden');
-      engine.startMultiplayerMatch(net, room, selectedWeapon);
+      settingsOverlay.classList.add('hidden');
+      engine.startMultiplayerMatch(net, room, selectedPrimary);
     },
     onMatchOver: (winner, scores, players) => {
       engine.handleMpMatchOver(winner, scores, players);
@@ -428,6 +594,7 @@ function bootstrap(): void {
     onPlayerLeft: (id, cs) => engine.handleRemotePlayerLeft(id, cs),
     onShot: (msg) => engine.handleRemoteShot(msg),
     onGrenade: (msg) => engine.handleRemoteGrenade(msg),
+    onSmoke: (msg) => engine.handleRemoteSmoke(msg),
     onArtillery: (msg) => engine.handleRemoteArtillery(msg),
     onUav: (msg) => engine.handleRemoteUav(msg),
     onDamaged: (msg) => engine.handleNetDamaged(msg),
@@ -439,7 +606,6 @@ function bootstrap(): void {
     onCoopMissionEnd: (victory, players) => engine.handleCoopMissionEndRemote(victory, players),
   };
 
-  // Multiplayer Menu Actions
   document.getElementById('btn-mp-create')!.onclick = () => {
     showMpError(null);
     const cs = (mpCallsignInput.value.trim().toUpperCase() || 'MITCHELL').slice(0, 16);
@@ -450,6 +616,7 @@ function bootstrap(): void {
       missionId: mpCreateMissionId,
       difficulty: selectedDifficulty,
       scoreLimit: mpCreateScoreLimit,
+      botCount: mpCreateMode === 'coop' ? 0 : mpCreateBotCount,
     });
   };
 
@@ -491,7 +658,6 @@ function bootstrap(): void {
     }
   };
 
-  // In-game Quick Chat handling
   engine.onOpenChatRequest = () => {
     ingameChatBox.classList.remove('hidden');
     ingameChatInput.value = '';
@@ -513,12 +679,12 @@ function bootstrap(): void {
     }
   });
 
-  // Singleplayer & Shared Modal Controls
   const launchSingleplayer = () => {
     mainMenu.classList.add('hidden');
     pauseOverlay.classList.add('hidden');
     debriefOverlay.classList.add('hidden');
-    engine.startMission(MISSIONS[selectedMissionIdx], selectedWeapon, selectedDifficulty);
+    settingsOverlay.classList.add('hidden');
+    engine.startMission(MISSIONS[selectedMissionIdx], selectedPrimary, selectedDifficulty);
   };
 
   const returnToMenuOrLobby = () => {
@@ -527,6 +693,7 @@ function bootstrap(): void {
     ingameChatBox.classList.add('hidden');
     pauseOverlay.classList.add('hidden');
     debriefOverlay.classList.add('hidden');
+    settingsOverlay.classList.add('hidden');
     mainMenu.classList.remove('hidden');
     if (wasMp) {
       if (net.currentRoom && net.currentRoom.status === 'playing') {
@@ -542,13 +709,14 @@ function bootstrap(): void {
 
   engine.onPauseChange = (paused) => {
     pauseOverlay.classList.toggle('hidden', !paused);
+    if (!paused) settingsOverlay.classList.add('hidden');
     const restartBtn = document.getElementById('btn-restart')!;
     restartBtn.classList.toggle('hidden', engine.isMultiplayer);
     document.getElementById('btn-menu')!.textContent = engine.isMultiplayer ? 'LEAVE TO MP LOBBY' : 'RETURN TO HQ';
   };
 
   engine.onMissionEnd = (stats) => {
-    saveCompleted(stats);
+    saveCareerProgress(stats);
     pauseOverlay.classList.add('hidden');
     engine.hud.showDebrief(stats, selectedMissionIdx < MISSIONS.length - 1);
   };
@@ -558,11 +726,8 @@ function bootstrap(): void {
   document.getElementById('btn-restart')!.onclick = launchSingleplayer;
   document.getElementById('btn-menu')!.onclick = returnToMenuOrLobby;
   document.getElementById('btn-debrief-retry')!.onclick = () => {
-    if (engine.isMultiplayer) {
-      returnToMenuOrLobby();
-    } else {
-      launchSingleplayer();
-    }
+    if (engine.isMultiplayer) returnToMenuOrLobby();
+    else launchSingleplayer();
   };
   document.getElementById('btn-debrief-menu')!.onclick = returnToMenuOrLobby;
   document.getElementById('btn-next-mission')!.onclick = () => {
@@ -570,7 +735,6 @@ function bootstrap(): void {
     launchSingleplayer();
   };
 
-  // Initialize default transport + handle shareable invite URL parameters (?transport=p2p|ws&room=CODE&server=URL)
   const urlParams = new URLSearchParams(window.location.search);
   const inviteRoom = urlParams.get('room')?.trim().toUpperCase();
   const inviteServer = urlParams.get('server')?.trim();
@@ -596,7 +760,6 @@ function bootstrap(): void {
     if (initialTransport === 'p2p') {
       net.joinRoom(inviteRoom, cs);
     } else {
-      // Wait briefly for WebSocket welcome before auto-joining invited room
       const prevList = net.callbacks.onRoomList;
       let autoJoined = false;
       net.callbacks.onRoomList = (rooms) => {

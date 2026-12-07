@@ -367,3 +367,88 @@ export function createRemotePlayerEntity(params: {
     lastUpdate: performance.now(),
   };
 }
+
+export function createPvpBotEntity(
+  id: string,
+  callsign: string,
+  mpTeam: MultiplayerTeam,
+  spawnPos: [number, number, number]
+): SoldierEntity & { mpTeam: MultiplayerTeam; respawnTimer: number } {
+  const visualTeam = mpTeam === 'ghost' ? 'ghost' : 'enemy';
+  const role = mpTeam === 'ghost' ? 'rifleman' : 'elite';
+  const parts = createSoldierMesh(visualTeam, role);
+  const pos = new THREE.Vector3(spawnPos[0], spawnPos[1], spawnPos[2]);
+  parts.mesh.position.copy(pos);
+  return {
+    id,
+    callsign,
+    team: visualTeam,
+    role,
+    mpTeam,
+    respawnTimer: 0,
+    ...parts,
+    position: pos,
+    velocity: new THREE.Vector3(),
+    yaw: mpTeam === 'ghost' ? Math.PI : 0,
+    hp: 100,
+    maxHp: 100,
+    alive: true,
+    crouching: false,
+    fireCooldown: 0.8 + Math.random() * 0.6,
+    burstLeft: 0,
+    reloadTimer: 0,
+    spotted: mpTeam === 'ghost',
+    spottedTimer: 0,
+    alerted: true,
+    state: 'attack',
+    order: 'attack',
+    targetPos: null,
+    targetEntityId: null,
+    patrolPoints: [],
+    patrolIndex: 0,
+    walkPhase: Math.random() * 6,
+    hitFlashTimer: 0,
+    voiceCooldown: 0,
+    speed: 5.4,
+    accuracy: 0.52,
+    damage: 14,
+    fireRate: 5.5,
+    engagementRange: 62,
+    stuckTimer: 0,
+    lastCheckPos: pos.clone(),
+  };
+}
+
+export function createSupplyPickupMesh(kind: 'ammo' | 'medkit'): THREE.Group {
+  const g = new THREE.Group();
+  const isMed = kind === 'medkit';
+  const box = new THREE.Mesh(
+    new THREE.BoxGeometry(0.56, 0.34, 0.42),
+    new THREE.MeshStandardMaterial({
+      color: isMed ? 0xd9e8e0 : 0x4c583c,
+      roughness: 0.55,
+      metalness: 0.25,
+    })
+  );
+  box.position.y = 0.45;
+  const accentMat = new THREE.MeshBasicMaterial({ color: isMed ? 0x58ff95 : 0xffbe46 });
+  if (isMed) {
+    const h = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.06, 0.08), accentMat);
+    h.position.set(0, 0.64, 0);
+    const v = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 0.24), accentMat);
+    v.position.set(0, 0.64, 0);
+    g.add(h, v);
+  } else {
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.07, 0.14), accentMat);
+    stripe.position.set(0, 0.46, 0);
+    g.add(stripe);
+  }
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.38, 0.48, 16),
+    new THREE.MeshBasicMaterial({ color: isMed ? 0x58ff95 : 0xffbe46, side: THREE.DoubleSide, transparent: true, opacity: 0.65 })
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.05;
+  g.add(box, ring);
+  return g;
+}

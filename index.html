@@ -109,6 +109,16 @@
             <div>HOSTILES <span id="hud-hostiles">0</span></div>
             <div>KILLS <span id="hud-kills">0</span></div>
           </div>
+          <div id="telemetry-strip">
+            <span id="hud-fps">60 FPS</span>
+            <span id="hud-ping">LOCAL</span>
+          </div>
+        </div>
+
+        <!-- Live Cross-Com Rotating Mini-Radar -->
+        <div id="mini-radar-box">
+          <canvas id="mini-radar-canvas" width="156" height="156"></canvas>
+          <div class="radar-label">TAC RADAR</div>
         </div>
 
         <!-- Multiplayer Live Kill Feed -->
@@ -182,6 +192,7 @@
               <div class="weapon-meta">
                 <span id="fire-mode-badge">AUTO [B]</span>
                 <span id="grenade-badge">FRAG [G] x3</span>
+                <span id="smoke-badge">SMOKE [Z] x2</span>
               </div>
             </div>
             <div class="ammo-readout">
@@ -253,6 +264,8 @@
                 MULTIPLAYER (CO-OP / TDM / FFA)
                 <span id="mp-conn-pill" class="conn-pill offline">CONNECTING</span>
               </button>
+              <button id="btn-open-settings-menu" class="mode-tab">SETTINGS</button>
+              <div id="career-rank-badge" class="career-badge">RANK: OPERATOR · 0 KILLS</div>
             </div>
           </header>
 
@@ -284,10 +297,10 @@
 
               <div class="controls-summary">
                 <div><b>WASD</b> Move · <b>Mouse</b> Aim · <b>LMB</b> Fire · <b>RMB</b> ADS</div>
-                <div><b>Shift</b> Sprint · <b>Ctrl</b> Crouch · <b>Q/E</b> Lean · <b>Space</b> Jump</div>
-                <div><b>1-4</b> Weapons · <b>R</b> Reload · <b>G</b> Frag · <b>B</b> Fire Mode</div>
+                <div><b>Shift</b> Sprint · <b>Ctrl/C</b> Crouch · <b>Q/E</b> Lean · <b>Space</b> Jump</div>
+                <div><b>1-4</b> Weapons · <b>R</b> Reload · <b>G</b> Frag · <b>Z</b> Smoke · <b>B</b> Fire Mode</div>
                 <div><b>F</b> Quick Squad Order · <b>F1-F4</b> Select Ghost · <b>5-8</b> Orders</div>
-                <div><b>V</b> UAV Drone · <b>X</b> Artillery · <b>T</b> Cross-Com Cam · <b>N</b> NVG · <b>M</b> Tac Map</div>
+                <div><b>V</b> UAV Drone · <b>X</b> Artillery · <b>T</b> Cross-Com Cam · <b>N</b> NVG · <b>M</b> Map</div>
               </div>
             </section>
           </div>
@@ -345,6 +358,10 @@
                   <label>MATCH GOAL (TDM / FFA KILLS)</label>
                   <div id="mp-score-picker" class="pill-group"></div>
                 </div>
+                <div class="config-row">
+                  <label>AI BOT FILL (TDM / FFA)</label>
+                  <div id="mp-bot-picker" class="pill-group"></div>
+                </div>
                 <button id="btn-mp-create" class="btn-deploy">
                   <span>CREATE MULTIPLAYER ROOM</span>
                   <small>HOST CO-OP, TEAM DEATHMATCH OR FREE-FOR-ALL</small>
@@ -394,7 +411,11 @@
                   <div id="lobby-score-picker" class="pill-group"></div>
                 </div>
                 <div class="config-row">
-                  <label>YOUR STARTING WEAPON</label>
+                  <label>AI BOT FILL (PVP)</label>
+                  <div id="lobby-bot-picker" class="pill-group"></div>
+                </div>
+                <div class="config-row">
+                  <label>YOUR PRIMARY RIFLE (SLOT 1)</label>
                   <div id="lobby-weapon-picker" class="pill-group"></div>
                 </div>
                 <button id="btn-lobby-start" class="btn-deploy">
@@ -428,8 +449,50 @@
           </div>
           <div class="modal-actions">
             <button id="btn-resume" class="btn-deploy">RESUME OPERATION</button>
+            <button id="btn-open-settings-pause" class="btn-secondary">SETTINGS (SENSITIVITY / FOV / AUDIO)</button>
             <button id="btn-restart" class="btn-secondary">RESTART MISSION</button>
             <button id="btn-menu" class="btn-secondary">RETURN TO HQ</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Settings Modal -->
+      <div id="settings-overlay" class="hidden">
+        <div class="modal-card">
+          <div class="modal-eyebrow">CROSS-COM SYSTEM CONFIG</div>
+          <h2>TACTICAL SETTINGS</h2>
+          <div class="settings-list">
+            <label class="setting-row">
+              <span>MOUSE SENSITIVITY <b id="set-sens-val">1.0x</b></span>
+              <input id="set-sens" type="range" min="0.3" max="2.5" step="0.1" value="1.0" />
+            </label>
+            <label class="setting-row">
+              <span>FIELD OF VIEW (FOV) <b id="set-fov-val">74°</b></span>
+              <input id="set-fov" type="range" min="65" max="95" step="1" value="74" />
+            </label>
+            <label class="setting-row">
+              <span>MASTER VOLUME <b id="set-vol-val">60%</b></span>
+              <input id="set-vol" type="range" min="0" max="100" step="5" value="60" />
+            </label>
+            <label class="setting-check">
+              <input id="set-muted" type="checkbox" />
+              <span>MUTE ALL AUDIO</span>
+            </label>
+            <label class="setting-check">
+              <input id="set-invert-y" type="checkbox" />
+              <span>INVERT MOUSE Y-AXIS</span>
+            </label>
+            <label class="setting-check">
+              <input id="set-high-quality" type="checkbox" checked />
+              <span>HIGH GRAPHICS (SHADOWS, SHELL CASINGS &amp; MUZZLE LIGHTS)</span>
+            </label>
+            <label class="setting-check">
+              <input id="set-mini-radar" type="checkbox" checked />
+              <span>SHOW CORNER LIVE MINI-RADAR</span>
+            </label>
+          </div>
+          <div class="modal-actions">
+            <button id="btn-close-settings" class="btn-deploy">SAVE &amp; CLOSE</button>
           </div>
         </div>
       </div>

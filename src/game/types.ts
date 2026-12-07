@@ -1,12 +1,38 @@
 import * as THREE from 'three';
 
-export type WeaponId = 'scarl' | 'mp5sd' | 'barrett' | 'beretta';
+export type WeaponId = 'scarl' | 'mrc' | 'm249' | 'mp5sd' | 'barrett' | 'beretta';
+export type PrimaryRifleId = 'scarl' | 'mrc' | 'm249';
 export type FireMode = 'auto' | 'semi';
 export type Difficulty = 'normal' | 'veteran' | 'ghost';
 export type SquadOrderType = 'move' | 'follow' | 'attack' | 'cover';
 export type CrossComFeedMode = 'uav' | 'allen' | 'brown' | 'kirkland' | string;
 export type MultiplayerMode = 'coop' | 'tdm' | 'ffa';
 export type MultiplayerTeam = 'ghost' | 'rebel' | 'ffa';
+
+export interface GameSettings {
+  sensitivity: number; // 0.3 .. 2.5 (default 1.0)
+  invertY: boolean;
+  fov: number; // 65 .. 95 (default 74)
+  volume: number; // 0 .. 1 (default 0.6)
+  muted: boolean;
+  highQuality: boolean;
+  showMiniRadar: boolean;
+}
+
+export interface SupplyPickup {
+  id: string;
+  kind: 'ammo' | 'medkit';
+  position: THREE.Vector3;
+  mesh: THREE.Group;
+  life: number;
+}
+
+export interface SmokeCloud {
+  position: THREE.Vector3;
+  radius: number;
+  life: number;
+  maxLife: number;
+}
 
 export interface RoomSummary {
   code: string;
@@ -15,6 +41,7 @@ export interface RoomSummary {
   missionId: string;
   difficulty: Difficulty;
   scoreLimit: number;
+  botCount?: number;
   status: 'lobby' | 'playing';
   playerCount: number;
   maxPlayers: number;

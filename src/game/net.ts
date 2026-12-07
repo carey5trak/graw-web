@@ -68,6 +68,7 @@ export interface NetCallbacks {
   onPlayerLeft?: (id: string, callsign: string) => void;
   onShot?: (msg: { id: string; from: [number, number, number]; to: [number, number, number]; weaponId: WeaponId; tracerColor: number }) => void;
   onGrenade?: (msg: { id: string; callsign: string; origin: [number, number, number]; dir: [number, number, number] }) => void;
+  onSmoke?: (msg: { id: string; callsign: string; origin: [number, number, number]; dir: [number, number, number] }) => void;
   onArtillery?: (msg: { id: string; callsign: string; target: [number, number, number] }) => void;
   onUav?: (msg: { id: string; callsign: string; team: 'ghost' | 'rebel' | 'ffa' }) => void;
   onDamaged?: (msg: { attackerId: string; attackerCallsign: string; fromPos: [number, number, number]; damage: number; hp: number; headshot: boolean }) => void;
@@ -320,6 +321,9 @@ export class MultiplayerClient {
       case 'grenade':
         this.callbacks.onGrenade?.(msg);
         break;
+      case 'smoke':
+        this.callbacks.onSmoke?.(msg);
+        break;
       case 'artillery':
         this.callbacks.onArtillery?.(msg);
         break;
@@ -363,6 +367,7 @@ export class MultiplayerClient {
     missionId: string;
     difficulty: Difficulty;
     scoreLimit: number;
+    botCount?: number;
   }): void {
     if (this.transport === 'ws') {
       this.send({ type: 'create_room', ...opts });
@@ -391,6 +396,7 @@ export class MultiplayerClient {
         missionId: opts.missionId,
         difficulty: opts.difficulty,
         scoreLimit: opts.scoreLimit,
+        botCount: opts.botCount || 0,
         hostId: this.selfId,
         hostCallsign: opts.callsign,
         emitLocal: (m) => this.handleMessage(m),
@@ -498,6 +504,7 @@ export class MultiplayerClient {
     missionId?: string;
     difficulty?: Difficulty;
     scoreLimit?: number;
+    botCount?: number;
   }): void {
     this.send({ type: 'update_room', ...opts });
   }

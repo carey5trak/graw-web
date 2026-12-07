@@ -25,6 +25,7 @@ export class P2PHostAuthority {
   private missionId: string;
   private difficulty: Difficulty;
   private scoreLimit: number;
+  private botCount: number;
   private hostId: string;
   private emitLocal: (msg: any) => void;
 
@@ -35,6 +36,7 @@ export class P2PHostAuthority {
     missionId: string;
     difficulty: Difficulty;
     scoreLimit: number;
+    botCount?: number;
     hostId: string;
     hostCallsign: string;
     emitLocal: (msg: any) => void;
@@ -45,6 +47,7 @@ export class P2PHostAuthority {
     this.missionId = opts.missionId;
     this.difficulty = opts.difficulty;
     this.scoreLimit = opts.scoreLimit;
+    this.botCount = Math.max(0, Math.min(6, opts.botCount || 0));
     this.hostId = opts.hostId;
     this.emitLocal = opts.emitLocal;
 
@@ -72,6 +75,7 @@ export class P2PHostAuthority {
       missionId: this.missionId,
       difficulty: this.difficulty,
       scoreLimit: this.scoreLimit,
+      botCount: this.botCount,
       status: this.status,
       playerCount: this.players.size,
       maxPlayers: this.mode === 'coop' ? 4 : 8,
@@ -245,6 +249,7 @@ export class P2PHostAuthority {
         if (typeof msg.missionId === 'string') this.missionId = safeStr(msg.missionId, 32, this.missionId);
         if (['normal', 'veteran', 'ghost'].includes(msg.difficulty)) this.difficulty = msg.difficulty;
         if (msg.scoreLimit) this.scoreLimit = Math.max(5, Math.min(50, Number(msg.scoreLimit) || 15));
+        if (msg.botCount !== undefined) this.botCount = Math.max(0, Math.min(6, Number(msg.botCount) || 0));
         this.broadcast({ type: 'room_state', room: this.getRoomState() });
         break;
       }
@@ -323,6 +328,7 @@ export class P2PHostAuthority {
 
       case 'shot':
       case 'grenade':
+      case 'smoke':
       case 'artillery':
       case 'uav': {
         if (this.status !== 'playing') return;
@@ -335,6 +341,36 @@ export class P2PHostAuthority {
           },
           sender.id
         );
+        break;
+      }
+
+      case 'bot_kill_event': {
+        if (this.status !== 'playing' || senderId !== this.hostId) return;
+        if (this.mode === 'tdm') {
+          if (msg.killerTeam === 'ghost') this.scores.ghost++;
+          else if (msg.killerTeam === 'rebel') this.scores.rebel++;
+        }
+        if (msg.killerPlayerId) {
+          const kp = this.players.get(msg.killerPlayerId);
+          if (kp) {
+            kp.kills++;
+            if (msg.headshot) kp.headshots++;
+          }
+        }
+        this.broadcast({
+          type: 'kill_event',
+          killerId: msg.killerPlayerId || 'bot',
+          killerCallsign: safeStr(msg.killerCallsign, 18, 'BOT'),
+          killerTeam: msg.killerTeam || 'ghost',
+          victimId: msg.victimId || 'bot',
+          victimCallsign: safeStr(msg.victimCallsign, 18, 'BOT'),
+          victimTeam: msg.victimTeam || 'rebel',
+          weaponId: msg.weaponId || 'scarl',
+          headshot: !!msg.headshot,
+          scores: { ...this.scores },
+        });
+        this.broadcast({ type: 'room_state', room: this.getRoomState() });
+        this.checkVictory();
         break;
       }
 
